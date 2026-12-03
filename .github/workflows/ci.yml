@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Tests run with dev settings; production checks below set their own values.
+      DJANGO_DEBUG: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Run tests
+        run: uv run python manage.py test
+
+      - name: Check migrations are up to date
+        run: uv run python manage.py makemigrations --check --dry-run
+
+      - name: Production settings check
+        env:
+          DJANGO_DEBUG: 'false'
+        run: |
+          export DJANGO_SECRET_KEY="$(uv run python -c 'from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())')"
+          uv run python manage.py check --deploy --fail-level ERROR
