@@ -5,6 +5,7 @@ description = "Django backend for the AI Calculator"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "dj-database-url~=3.0",
     "Django~=6.1.4",
     "django-cors-headers~=4.9.0",
     "python-dotenv~=1.2",
@@ -12,3 +13,23 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "DJ", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"*/tests.py" = ["S105", "S106"]
+
+[tool.ruff.format]
+quote-style = "single"

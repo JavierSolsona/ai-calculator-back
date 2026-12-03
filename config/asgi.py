@@ -1,5 +1,5 @@
 """
-ASGI config for config project.
+ASGI config for the ai-calculator-back project.
 
 It exposes the ASGI callable as a module-level variable named ``application``.
 
