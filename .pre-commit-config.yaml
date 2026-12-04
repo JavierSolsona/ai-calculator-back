@@ -1,0 +1,83 @@
+# Git hooks managed by pre-commit (https://pre-commit.com).
+# One-time setup: `uv run pre-commit install` (installs the pre-commit, commit-msg and
+# pre-push hooks listed in default_install_hook_types).
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    # Some of these hooks also declare pre-push in their manifest; pin them to pre-commit.
+    hooks:
+      - id: trailing-whitespace
+        stages: [pre-commit]
+        exclude: ^uv\.lock$
+      - id: end-of-file-fixer
+        stages: [pre-commit]
+        exclude: ^uv\.lock$
+      - id: mixed-line-ending
+        args: [--fix=lf]
+        exclude: ^uv\.lock$
+      - id: check-yaml
+      - id: check-toml
+        exclude: ^uv\.lock$
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        stages: [pre-commit]
+        exclude: ^uv\.lock$
+      - id: detect-private-key
+      - id: check-case-conflict
+
+  # Ruff runs from the project environment (uv.lock), so hooks and CI use the same version.
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+  # Commit messages must follow Conventional Commits. Same types as the frontend's
+  # commitlint (@commitlint/config-conventional). Scopes are optional.
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert]
+
+  # conventional-pre-commit does not check length: keep commitlint's 100-char header limit.
+  - repo: local
+    hooks:
+      - id: commit-msg-header-length
+        name: commit message header <= 100 characters
+        entry: '\A[^\n]{101,}'
+        language: pygrep
+        args: [--multiline]
+        stages: [commit-msg]
+
+  # Fast checks before code leaves the machine. They import Django settings, so they
+  # need a .env (or DJANGO_DEBUG=true), like the tests.
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: uv run mypy .
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+      - id: django-tests
+        name: django tests
+        entry: uv run python manage.py test
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
