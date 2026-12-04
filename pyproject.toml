@@ -16,6 +16,10 @@ package = false
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
+    "django-stubs>=6.1.2",
+    "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
     "ruff>=0.17.6",
 ]
 
@@ -33,3 +37,27 @@ ignore = ["S101"]
 
 [tool.ruff.format]
 quote-style = "single"
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["mypy_django_plugin.main"]
+# Start non-strict; raising strictness is a later decision.
+strict = false
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+exclude = ['^\.venv/']
+
+[tool.django-stubs]
+django_settings_module = "config.settings"
+
+[tool.coverage.run]
+branch = true
+source = ["config", "core"]
+omit = ["manage.py", "*/wsgi.py", "*/asgi.py", "*/migrations/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 80
