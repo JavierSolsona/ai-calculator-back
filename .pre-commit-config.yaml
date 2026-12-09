@@ -20,7 +20,6 @@ repos:
         exclude: ^uv\.lock$
       - id: check-yaml
       - id: check-toml
-        exclude: ^uv\.lock$
       - id: check-merge-conflict
       - id: check-added-large-files
         stages: [pre-commit]

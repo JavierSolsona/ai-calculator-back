@@ -36,11 +36,11 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "coverage", specifier = ">=7.18.0" },
-    { name = "django-stubs", specifier = ">=6.1.2" },
-    { name = "mypy", specifier = ">=2.4.1" },
-    { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "ruff", specifier = ">=0.17.6" },
+    { name = "coverage", specifier = "~=7.18" },
+    { name = "django-stubs", specifier = "~=6.1.2" },
+    { name = "mypy", specifier = "~=2.4" },
+    { name = "pre-commit", specifier = "~=4.7" },
+    { name = "ruff", specifier = "~=0.17.6" },
 ]
 
 [[package]]

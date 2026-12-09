@@ -1,4 +1,6 @@
 # https://editorconfig.org
+# Shared on purpose: this file is identical in ai-calculator-front and ai-calculator-back,
+# so the [*.py] and [Makefile] sections only apply to the backend.
 root = true
 
 [*]
