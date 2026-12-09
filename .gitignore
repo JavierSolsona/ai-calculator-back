@@ -8,6 +8,7 @@ db.sqlite3
 .coverage
 htmlcov/
 .ruff_cache/
+.mypy_cache/
 
 # Editors and OS
 .idea/

@@ -30,8 +30,13 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      - name: Run tests
-        run: uv run python manage.py test
+      - name: Type check
+        run: uv run mypy .
+
+      - name: Run tests with coverage
+        run: |
+          uv run coverage run manage.py test
+          uv run coverage report
 
       - name: Check migrations are up to date
         run: uv run python manage.py makemigrations --check --dry-run

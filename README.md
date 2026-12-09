@@ -75,16 +75,69 @@ is needed.
 
 ## Development
 
-Tests need `.env` (or `DJANGO_DEBUG=true` in the environment).
+Tests and the type check import the Django settings, so they need `.env` (or
+`DJANGO_DEBUG=true` in the environment).
 
 ```bash
 uv run python manage.py test
-uv run ruff check .          # lint
-uv run ruff format .         # format
+uv run ruff check .                     # lint
+uv run ruff format .                    # format
+uv run mypy .                           # type check (mypy + django-stubs)
+uv run coverage run manage.py test      # tests with coverage
+uv run coverage report                  # coverage summary; fails below 80%
+uv run coverage html                    # optional HTML report in htmlcov/
+uv run pre-commit run --all-files       # run every pre-commit hook on the whole repo
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint, format check, tests, a migrations check and
-`check --deploy` with production settings.
+Tool settings (Ruff, mypy, coverage) live in `pyproject.toml`. Editor settings shared with
+the frontend live in `.editorconfig`.
+
+CI (`.github/workflows/ci.yml`) runs lint, format check, type check, tests with coverage
+(minimum 80%), a migrations check and `check --deploy` with production settings.
+
+### Git hooks
+
+Hooks are managed by [pre-commit](https://pre-commit.com) (`.pre-commit-config.yaml`).
+Install them once per clone:
+
+```bash
+uv run pre-commit install   # installs the pre-commit, commit-msg and pre-push hooks
+```
+
+| Hook | Runs |
+|---|---|
+| `pre-commit` | Whitespace, end-of-file and line-ending fixes, YAML/TOML checks, merge-conflict markers, large files, private keys, then `ruff check --fix` and `ruff format` on the staged Python files |
+| `commit-msg` | Conventional Commits format check (header at most 100 characters) |
+| `pre-push` | `mypy .` and the test suite (needs `.env` or `DJANGO_DEBUG=true`) |
+
+Ruff runs through `uv run`, so the hooks use the same Ruff version as `uv.lock` and CI. If a
+fixer changes a file, the commit stops: review the change, `git add` it and commit again.
+
+### Commit messages
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/), the
+same rules as the frontend:
+
+```
+<type>(<optional scope>): <description>
+
+[optional body]
+```
+
+Allowed types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`,
+`chore`, `revert`. Add `!` before the colon for a breaking change. Leave a blank line
+between the header and the body. Examples:
+
+```
+feat(core): add calculation endpoint
+fix: return 405 for unsupported methods
+docs(readme): document git hooks
+ci!: require Python 3.13
+```
+
+In an emergency you can skip the hooks with `git commit --no-verify` (or
+`git push --no-verify`). CI still runs lint, format, type and test checks, so fix the
+problem before merging.
 
 ## Managing dependencies
 
