@@ -1,7 +1,12 @@
+import os
+from unittest import mock
+
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.test import Client, SimpleTestCase, override_settings
 from django.urls import reverse
 
-from config.env import weak_secret_key_reason
+from config.env import DEV_DATABASE_URL, database_url, weak_secret_key_reason
 
 
 class HealthEndpointTests(SimpleTestCase):
@@ -105,3 +110,36 @@ class SecretKeyValidationTests(SimpleTestCase):
         for label, key in weak_keys.items():
             with self.subTest(label):
                 self.assertIsNotNone(weak_secret_key_reason(key))
+
+
+class DatabaseUrlTests(SimpleTestCase):
+    url = 'postgres://user:pass@db.example:5432/calc'
+
+    def test_set_value_is_returned(self):
+        for debug in (True, False):
+            with self.subTest(debug=debug), mock.patch.dict(os.environ, {'DATABASE_URL': self.url}):
+                self.assertEqual(database_url(debug), self.url)
+
+    def test_value_is_stripped(self):
+        with mock.patch.dict(os.environ, {'DATABASE_URL': f'  {self.url}\n'}):
+            self.assertEqual(database_url(False), self.url)
+
+    def test_blank_value_is_treated_as_unset(self):
+        with mock.patch.dict(os.environ, {'DATABASE_URL': '   '}):
+            self.assertEqual(database_url(True), DEV_DATABASE_URL)
+            with self.assertRaises(ImproperlyConfigured):
+                database_url(False)
+
+    def test_unset_with_debug_uses_local_dev_database(self):
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertEqual(
+                database_url(True),
+                'postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator',
+            )
+
+    def test_unset_without_debug_is_rejected(self):
+        with mock.patch.dict(os.environ, clear=True), self.assertRaises(ImproperlyConfigured):
+            database_url(False)
+
+    def test_default_database_uses_postgresql(self):
+        self.assertEqual(settings.DATABASES['default']['ENGINE'], 'django.db.backends.postgresql')

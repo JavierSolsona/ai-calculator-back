@@ -11,9 +11,25 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # GitHub Actions service database (no Docker steps of our own). Dev-only credentials.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: ai_calculator
+          POSTGRES_USER: ai_calculator
+          POSTGRES_PASSWORD: ai_calculator
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ai_calculator -d ai_calculator"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       # Tests run with dev settings; production checks below set their own values.
       DJANGO_DEBUG: 'true'
+      DATABASE_URL: postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +53,9 @@ jobs:
         run: |
           uv run coverage run manage.py test
           uv run coverage report
+
+      - name: Apply migrations to PostgreSQL
+        run: uv run python manage.py migrate --noinput
 
       - name: Check migrations are up to date
         run: uv run python manage.py makemigrations --check --dry-run
