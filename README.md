@@ -53,6 +53,10 @@ docker compose down -v      # stop AND delete the database volume (all data is l
   The image sets `COVERAGE_FILE=/tmp/.coverage` because the container user cannot write
   to the bind-mounted `/app`.
 - Migrations are applied automatically when the `backend` container starts.
+- Create new migrations on the host, not in the container (the container user cannot
+  write to the bind-mounted `/app`, so `docker compose exec backend python manage.py
+  makemigrations` cannot save the files): `uv run python manage.py makemigrations` (with
+  `docker compose up -d db` running). The container applies them on its next start.
 - The source is bind-mounted into the container, so edits on the host reload `runserver`
   automatically. Rebuild (`docker compose up --build`) only after changing dependencies
   (`pyproject.toml` / `uv.lock`). The container's virtualenv lives in `/opt/venv`, so the
