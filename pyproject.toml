@@ -8,6 +8,7 @@ dependencies = [
     "dj-database-url~=3.0",
     "Django~=6.1.4",
     "django-cors-headers~=4.9.0",
+    "psycopg[binary]~=3.2",
     "python-dotenv~=1.2",
 ]
 

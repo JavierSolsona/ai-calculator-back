@@ -17,7 +17,7 @@ import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-from config.env import env_bool, env_int, env_list, weak_secret_key_reason
+from config.env import database_url, env_bool, env_int, env_list, weak_secret_key_reason
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 # BASE_DIR is the repository root (the folder that holds manage.py).
@@ -100,11 +100,14 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-# DATABASE_URL, e.g. postgres://user:pass@host:5432/dbname. Defaults to local SQLite.
+# PostgreSQL via DATABASE_URL, e.g. postgres://user:pass@host:5432/dbname. With DEBUG
+# on and DATABASE_URL unset, the local dev database from docker-compose.yml is used;
+# with DEBUG off, DATABASE_URL is required.
 DATABASES = {
-    'default': dj_database_url.config(
-        default=f'sqlite:///{BASE_DIR / "db.sqlite3"}',
+    'default': dj_database_url.parse(
+        database_url(DEBUG),
         conn_max_age=env_int('DATABASE_CONN_MAX_AGE', 0),
+        conn_health_checks=True,
     ),
 }
 

@@ -12,6 +12,10 @@ INSECURE_SECRET_KEY_PREFIX = 'django-insecure-'  # noqa: S105 (a prefix to rejec
 SECRET_KEY_MIN_LENGTH = 50
 SECRET_KEY_MIN_UNIQUE_CHARACTERS = 5
 
+# Local development database, used only while DEBUG is on and DATABASE_URL is unset.
+# Dev-only credentials: they match the `db` service in docker-compose.yml.
+DEV_DATABASE_URL = 'postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator'
+
 
 def env_bool(name, default=False):
     value = os.environ.get(name)
@@ -33,6 +37,18 @@ def env_int(name, default=0):
 def env_list(name, default=''):
     value = os.environ.get(name, default)
     return [item.strip() for item in value.split(',') if item.strip()]
+
+
+def database_url(debug):
+    """Return DATABASE_URL, falling back to the local PostgreSQL only while DEBUG is on."""
+    value = os.environ.get('DATABASE_URL', '').strip()
+    if value:
+        return value
+    if debug:
+        return DEV_DATABASE_URL
+    raise ImproperlyConfigured(
+        'DATABASE_URL must be set when DJANGO_DEBUG is off, e.g. postgres://user:pass@host:5432/db.'
+    )
 
 
 def weak_secret_key_reason(key):

@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+.env
+db.sqlite3
+**/__pycache__
+**/*.py[cod]
+.coverage
+htmlcov
+.ruff_cache
+.mypy_cache
+staticfiles
+.idea
+.vscode
