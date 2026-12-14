@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from unittest import mock
 
@@ -6,6 +7,7 @@ from django.contrib.auth import password_validation
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import MinimumLengthValidator
 from django.core.cache import cache
+from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError
 from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
@@ -13,8 +15,6 @@ from rest_framework.test import APIClient, APITestCase
 from rest_framework.throttling import ScopedRateThrottle
 
 from accounts.serializers import EMAIL_TAKEN_MESSAGE, RegisterSerializer
-from config import settings as config_settings
-from config.env import env_list
 
 CSRF_URL = '/api/auth/csrf/'
 REGISTER_URL = '/api/auth/register/'
@@ -25,6 +25,28 @@ HEALTH_URL = '/api/health/'
 
 STRONG_PASSWORD = 'Correct-Horse-Battery-42'
 INVALID_CREDENTIALS = {'detail': 'Invalid email or password.'}
+
+
+DEBUG_ENV = {'DJANGO_DEBUG': 'true'}
+PRODUCTION_ENV = {
+    'DJANGO_DEBUG': 'false',
+    'DJANGO_SECRET_KEY': 'k3y-' + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN',
+    'DATABASE_URL': 'postgres://user:pass@db.example.com:5432/app',
+}
+
+
+def load_settings(env):
+    """Execute config/settings.py as a fresh module with exactly ``env`` as environment.
+
+    The .env file is not loaded, and the live ``config.settings`` / ``django.conf``
+    settings are left untouched.
+    """
+    spec = importlib.util.find_spec('config.settings')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch('dotenv.load_dotenv'):
+        spec.loader.exec_module(module)
+    return module
 
 
 def throttle_rates(**rates):
@@ -589,15 +611,55 @@ class SettingsTests(SimpleTestCase):
         )
 
     def test_csrf_trusted_origins_default_includes_vite_dev_server(self):
-        # Both defaults are read with an empty environment, so a local .env or shell
-        # value for CSRF_TRUSTED_ORIGINS or CORS_ALLOWED_ORIGINS can't affect the result.
-        default = config_settings.DEFAULT_FRONTEND_ORIGINS
-        with mock.patch.dict(os.environ, clear=True):
-            csrf_origins = env_list('CSRF_TRUSTED_ORIGINS', default)
-            cors_origins = env_list('CORS_ALLOWED_ORIGINS', default)
-        self.assertIn('http://localhost:5173', csrf_origins)
-        self.assertIn('http://127.0.0.1:5173', csrf_origins)
-        self.assertEqual(csrf_origins, cors_origins)
+        # Read with an empty environment (plus DEBUG on), so a local .env or shell value
+        # for CSRF_TRUSTED_ORIGINS or CORS_ALLOWED_ORIGINS can't affect the result.
+        module = load_settings(DEBUG_ENV)
+        self.assertIn('http://localhost:5173', module.CSRF_TRUSTED_ORIGINS)
+        self.assertIn('http://127.0.0.1:5173', module.CSRF_TRUSTED_ORIGINS)
+        self.assertEqual(module.CSRF_TRUSTED_ORIGINS, module.CORS_ALLOWED_ORIGINS)
+
+    def test_csrf_trusted_origins_default_is_empty_with_debug_off(self):
+        self.assertEqual(load_settings(PRODUCTION_ENV).CSRF_TRUSTED_ORIGINS, [])
+
+    def test_csrf_trusted_origins_can_be_set_with_debug_off(self):
+        env = {**PRODUCTION_ENV, 'CSRF_TRUSTED_ORIGINS': 'https://app.example.com'}
+        self.assertEqual(load_settings(env).CSRF_TRUSTED_ORIGINS, ['https://app.example.com'])
+
+    def test_throttle_rates_from_environment(self):
+        env = {
+            **DEBUG_ENV,
+            'AUTH_LOGIN_THROTTLE_RATE': ' 10/hour ',
+            'AUTH_REGISTER_THROTTLE_RATE': '3/day',
+        }
+        rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
+        self.assertEqual(rates, {'auth_login': '10/hour', 'auth_register': '3/day'})
+        # Both values are accepted by DRF's own parser.
+        throttle = ScopedRateThrottle()
+        for rate in rates.values():
+            throttle.parse_rate(rate)
+
+    def test_blank_throttle_rates_use_the_defaults(self):
+        env = {**DEBUG_ENV, 'AUTH_LOGIN_THROTTLE_RATE': '', 'AUTH_REGISTER_THROTTLE_RATE': '  '}
+        rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
+        self.assertEqual(rates, {'auth_login': '5/min', 'auth_register': '20/hour'})
+
+    def test_invalid_throttle_rates_fail_at_startup(self):
+        invalid = ('5', '/min', 'five/min', '0/min', '-1/min', '5/', '5/week', '5/min/x', '²/min')
+        for name in ('AUTH_LOGIN_THROTTLE_RATE', 'AUTH_REGISTER_THROTTLE_RATE'):
+            for value in invalid:
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesMessage(ImproperlyConfigured, name):
+                        load_settings({**DEBUG_ENV, name: value})
+
+    def test_num_proxies_from_environment(self):
+        for value, expected in (('', 0), ('0', 0), ('2', 2)):
+            with self.subTest(value=value):
+                module = load_settings({**DEBUG_ENV, 'DRF_NUM_PROXIES': value})
+                self.assertEqual(module.REST_FRAMEWORK['NUM_PROXIES'], expected)
+
+    def test_negative_num_proxies_fails_at_startup(self):
+        with self.assertRaisesMessage(ImproperlyConfigured, 'DRF_NUM_PROXIES must be at least 0'):
+            load_settings({**DEBUG_ENV, 'DRF_NUM_PROXIES': '-1'})
 
     def test_cors_allows_credentials(self):
         self.assertTrue(settings.CORS_ALLOW_CREDENTIALS)

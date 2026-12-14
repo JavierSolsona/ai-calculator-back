@@ -24,14 +24,48 @@ def env_bool(name, default=False):
     return value.strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
-def env_int(name, default=0):
+def env_int(name, default=0, min_value=None):
     value = os.environ.get(name)
     if value is None or not value.strip():
         return default
     try:
-        return int(value)
+        number = int(value)
     except ValueError as exc:
         raise ImproperlyConfigured(f'{name} must be an integer, got {value!r}.') from exc
+    if min_value is not None and number < min_value:
+        raise ImproperlyConfigured(f'{name} must be at least {min_value}, got {value!r}.')
+    return number
+
+
+# Periods DRF's throttles understand: DRF only looks at the first letter.
+THROTTLE_PERIODS = frozenset('smhd')
+
+
+def env_throttle_rate(name, default):
+    """Return a DRF throttle rate like '5/min', checked now rather than on each request.
+
+    Blank or unset uses ``default``. Anything DRF can't parse (it would raise on every
+    throttled request, i.e. a 500) raises ImproperlyConfigured at startup.
+    """
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    rate = value.strip()
+    num, sep, period = rate.partition('/')
+    valid = (
+        sep
+        and num.isascii()
+        and num.isdigit()
+        and int(num) > 0
+        and '/' not in period
+        and period[:1] in THROTTLE_PERIODS
+    )
+    if not valid:
+        raise ImproperlyConfigured(
+            f'{name} must look like <positive number>/<sec|min|hour|day>, '
+            f"e.g. '5/min', got {value!r}."
+        )
+    return rate
 
 
 def env_list(name, default=''):

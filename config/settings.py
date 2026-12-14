@@ -17,7 +17,14 @@ import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-from config.env import database_url, env_bool, env_int, env_list, weak_secret_key_reason
+from config.env import (
+    database_url,
+    env_bool,
+    env_int,
+    env_list,
+    env_throttle_rate,
+    weak_secret_key_reason,
+)
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 # BASE_DIR is the repository root (the folder that holds manage.py).
@@ -189,8 +196,9 @@ CORS_EXPOSE_HEADERS = ['Retry-After']
 
 # CSRF: origins allowed to send unsafe requests (POST, ...) cross-origin, e.g. the
 # React app's origin. Comma-separated, with scheme. Without the frontend's origin here,
-# Django rejects its POSTs with 403 "Origin checking failed".
-CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', DEFAULT_FRONTEND_ORIGINS)
+# Django rejects its POSTs with 403 "Origin checking failed". The local dev origins are
+# the default only while DEBUG is on; with DEBUG off nothing is trusted unless set.
+CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', DEFAULT_FRONTEND_ORIGINS if DEBUG else '')
 
 
 # Django REST framework
@@ -205,14 +213,16 @@ REST_FRAMEWORK = {
     'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
     'DEFAULT_PARSER_CLASSES': ['rest_framework.parsers.JSONParser'],
     # No default throttle classes: only login and register are throttled (per view).
-    # Rates look like '5/min' or '20/hour'. Counters live in the default cache.
+    # Rates look like '5/min' or '20/hour' (checked at startup; blank uses the
+    # default). Counters live in the default cache.
     'DEFAULT_THROTTLE_RATES': {
-        'auth_login': os.environ.get('AUTH_LOGIN_THROTTLE_RATE', '5/min'),
-        'auth_register': os.environ.get('AUTH_REGISTER_THROTTLE_RATE', '20/hour'),
+        'auth_login': env_throttle_rate('AUTH_LOGIN_THROTTLE_RATE', '5/min'),
+        'auth_register': env_throttle_rate('AUTH_REGISTER_THROTTLE_RATE', '20/hour'),
     },
     # Number of trusted reverse proxies in front of Django. With 0, clients are
     # identified by REMOTE_ADDR and X-Forwarded-For (which clients can fake) is ignored.
-    'NUM_PROXIES': env_int('DRF_NUM_PROXIES', 0),
+    # Negative values would make DRF trust a client-controlled X-Forwarded-For entry.
+    'NUM_PROXIES': env_int('DRF_NUM_PROXIES', 0, min_value=0),
 }
 
 

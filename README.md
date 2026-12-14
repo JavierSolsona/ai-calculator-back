@@ -93,10 +93,10 @@ git-ignored: never commit it or put real secrets in `.env.example`.
 | `DJANGO_SECRET_KEY` | none | With DEBUG off, startup fails if it is missing, a placeholder (`change-me`…), starts with `django-insecure-`, is shorter than 50 characters, or has fewer than 5 unique characters. With DEBUG on and the key empty, an insecure dev key is used |
 | `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000` | Comma-separated frontend origins |
-| `CSRF_TRUSTED_ORIGINS` | same as `CORS_ALLOWED_ORIGINS`' default | Comma-separated origins (with scheme) allowed to send unsafe requests (POST…) cross-origin, e.g. the React app. Without it, login/register/logout from the frontend get 403 "Origin checking failed" |
-| `AUTH_LOGIN_THROTTLE_RATE` | `5/min` | Login attempts allowed per client IP (`<n>/<sec\|min\|hour\|day>`) |
-| `AUTH_REGISTER_THROTTLE_RATE` | `20/hour` | Registration attempts allowed per client IP |
-| `DRF_NUM_PROXIES` | `0` | Number of trusted reverse proxies in front of Django. With `0`, the client IP is `REMOTE_ADDR` and `X-Forwarded-For` is ignored (clients can fake it). Set it when deployed behind a proxy, otherwise every user shares the proxy's IP for throttling |
+| `CSRF_TRUSTED_ORIGINS` | DEBUG on: same as `CORS_ALLOWED_ORIGINS`' default; DEBUG off: empty | Comma-separated origins (with scheme) allowed to send unsafe requests (POST…) cross-origin, e.g. the React app. Without it, login/register/logout from the frontend get 403 "Origin checking failed", so set it in production |
+| `AUTH_LOGIN_THROTTLE_RATE` | `5/min` | Login attempts allowed per client IP (`<n>/<sec\|min\|hour\|day>`, `n` ≥ 1). Blank uses the default; an invalid value stops startup with `ImproperlyConfigured` |
+| `AUTH_REGISTER_THROTTLE_RATE` | `20/hour` | Registration attempts allowed per client IP (same format and checks) |
+| `DRF_NUM_PROXIES` | `0` | Number of trusted reverse proxies in front of Django (≥ 0; a negative value stops startup). With `0`, the client IP is `REMOTE_ADDR` and `X-Forwarded-For` is ignored (clients can fake it). Set it when deployed behind a proxy, otherwise every user shares the proxy's IP for throttling |
 | `DATABASE_URL` | DEBUG on: `postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator` (the compose `db`). DEBUG off: none, required | PostgreSQL URL, e.g. `postgres://user:pass@host:5432/db` (via `dj-database-url`). With DEBUG off, startup fails if it is unset |
 | `DATABASE_CONN_MAX_AGE` | `0` | Seconds to keep database connections open |
 | `DJANGO_EMAIL_BACKEND` | console if DEBUG, else SMTP | Django email backend path (sets `MAILERS['default']`) |

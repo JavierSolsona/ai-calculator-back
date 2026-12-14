@@ -22,6 +22,19 @@ class HealthEndpointTests(SimpleTestCase):
         self.assertEqual(response['Content-Type'], 'application/json')
         self.assertEqual(response.json(), self.expected_payload)
 
+    def test_get_ignores_non_json_accept_header(self):
+        for accept in ('text/plain', 'text/html', 'application/xml'):
+            with self.subTest(accept=accept):
+                response = self.client.get(self.url, headers={'Accept': accept})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response['Content-Type'], 'application/json')
+                self.assertEqual(response.json(), self.expected_payload)
+
+    def test_head_ignores_non_json_accept_header(self):
+        response = self.client.head(self.url, headers={'Accept': 'text/plain'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+
     def test_head_returns_ok_without_body(self):
         response = self.client.head(self.url)
         self.assertEqual(response.status_code, 200)
