@@ -1,6 +1,8 @@
 # ai-calculator-back
 
-Django 6.1 backend for the AI Calculator. The frontend is a React 19 app.
+Django 6.1 backend for the AI Calculator, with an HTTP API built on
+[Django REST framework](https://www.django-rest-framework.org/) (DRF). The frontend is a
+React 19 app.
 
 ## Requirements
 
@@ -91,7 +93,10 @@ git-ignored: never commit it or put real secrets in `.env.example`.
 | `DJANGO_SECRET_KEY` | none | With DEBUG off, startup fails if it is missing, a placeholder (`change-me`…), starts with `django-insecure-`, is shorter than 50 characters, or has fewer than 5 unique characters. With DEBUG on and the key empty, an insecure dev key is used |
 | `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000` | Comma-separated frontend origins |
-| `CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins (with scheme) allowed to send unsafe requests cross-origin, e.g. the React app |
+| `CSRF_TRUSTED_ORIGINS` | same as `CORS_ALLOWED_ORIGINS`' default | Comma-separated origins (with scheme) allowed to send unsafe requests (POST…) cross-origin, e.g. the React app. Without it, login/register/logout from the frontend get 403 "Origin checking failed" |
+| `AUTH_LOGIN_THROTTLE_RATE` | `5/min` | Login attempts allowed per client IP (`<n>/<sec\|min\|hour\|day>`) |
+| `AUTH_REGISTER_THROTTLE_RATE` | `20/hour` | Registration attempts allowed per client IP |
+| `DRF_NUM_PROXIES` | `0` | Number of trusted reverse proxies in front of Django. With `0`, the client IP is `REMOTE_ADDR` and `X-Forwarded-For` is ignored (clients can fake it). Set it when deployed behind a proxy, otherwise every user shares the proxy's IP for throttling |
 | `DATABASE_URL` | DEBUG on: `postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator` (the compose `db`). DEBUG off: none, required | PostgreSQL URL, e.g. `postgres://user:pass@host:5432/db` (via `dj-database-url`). With DEBUG off, startup fails if it is unset |
 | `DATABASE_CONN_MAX_AGE` | `0` | Seconds to keep database connections open |
 | `DJANGO_EMAIL_BACKEND` | console if DEBUG, else SMTP | Django email backend path (sets `MAILERS['default']`) |
@@ -114,11 +119,18 @@ With DEBUG off, these default to the safe value. Each can be overridden.
 
 ```
 config/             Django project (settings, env helpers, root urls, wsgi/asgi)
-core/               Core app; API routes mounted under /api/
+core/               Core app; API routes mounted under /api/ (health)
+accounts/           Register, login, logout and current user; mounted under /api/auth/
 docker/             Container entrypoint (applies migrations, then runs the command)
 Dockerfile          Development image (runserver)
 docker-compose.yml  Local stack: PostgreSQL + backend
 ```
+
+Users are Django's built-in `auth.User` (no custom user model, no project migrations):
+`username` and `email` both hold the normalized (trimmed, lower-cased) email, and
+`first_name` holds the display name. Passwords are stored as salted PBKDF2-SHA256 hashes
+(Django's default hasher) and must be at least 16 characters and pass Django's
+similarity, common-password and all-numeric validators.
 
 The Django admin is not installed. Add it back (preferably at a non-default path) when it
 is needed.
@@ -128,9 +140,31 @@ is needed.
 | Method | Path | Description |
 |---|---|---|
 | GET, HEAD | `/api/health/` | Health check: `{"status": "ok", "service": "ai-calculator-back", "version": "1"}` |
+| GET | `/api/auth/csrf/` | Sets the `csrftoken` cookie and returns `{"csrfToken": "…"}` |
+| POST | `/api/auth/register/` | Create an account (`name`, `email`, `password`). Does not log in. Throttled |
+| POST | `/api/auth/login/` | Log in with `email` + `password`; starts a session. Throttled |
+| POST | `/api/auth/logout/` | End the session (logged in only) |
+| GET | `/api/auth/me/` | The logged-in user, or 401 |
 
+The full auth contract (bodies, errors, CSRF flow) is in the feature's `api-contract.md`.
+
+- All endpoints are DRF views that accept and return JSON only (other request content
+  types get 415). Errors use DRF's shapes: `{"<field>": ["…"]}` for validation (400) and
+  `{"detail": "…"}` for everything else.
+- Authentication is the Django session cookie. Unauthenticated requests to protected
+  endpoints get `401` with `WWW-Authenticate: Session`. CORS allows credentials for the
+  origins in `CORS_ALLOWED_ORIGINS` only.
+- Every POST needs CSRF: the `csrftoken` cookie plus an `X-CSRFToken` header (from
+  `GET /api/auth/csrf/`). This also applies to anonymous register and login. Login and
+  logout rotate the token.
+- Login and register are throttled per client IP (see the variables above). Over the
+  limit they return `429` with a `Retry-After` header, which CORS exposes to the
+  frontend (`Access-Control-Expose-Headers: Retry-After`). Counters live in Django's cache:
+  with the default local-memory cache they are per process and reset on restart, so
+  configure a shared cache (e.g. Redis) when running several workers.
 - `version` is the API contract version, not the package version in `pyproject.toml`.
-- Other methods get `405` with `Allow: GET, HEAD`.
+- Health accepts only GET and HEAD: other methods get `405` with `Allow: GET, HEAD` (and a
+  JSON `{"detail": …}` body).
 - A URL without the trailing slash (`/api/health`) is redirected to `/api/health/`: `301`
   for GET and HEAD, and `308` for other methods, which keeps the method and body. The
   behaviour is the same with DEBUG on or off.
@@ -154,8 +188,11 @@ uv run pre-commit run --all-files       # run every pre-commit hook on the whole
 Tool settings (Ruff, mypy, coverage) live in `pyproject.toml`. Editor settings shared with
 the frontend live in `.editorconfig`.
 
-The current tests don't touch the database. Tests that do (Django `TestCase`) need the
-PostgreSQL from `docker compose up -d db`.
+The test suite needs PostgreSQL: the `accounts` tests (DRF `APITestCase`) create users in
+a test database. Start the database with `docker compose up -d db` before running
+`uv run python manage.py test` on the host, or run the tests in the backend container
+(`docker compose exec backend python manage.py test`). Without the database, the test run
+fails with a connection error. Only the `core` health tests (`SimpleTestCase`) run without it.
 
 CI (`.github/workflows/ci.yml`) runs lint, format check, type check, tests with coverage
 (minimum 80%), `migrate` against a PostgreSQL service, a migrations check and
@@ -217,7 +254,11 @@ uv lock --upgrade      # upgrade locked versions
 ## Before deploying
 
 - Set `DJANGO_DEBUG=false`, a strong `DJANGO_SECRET_KEY`, real `DJANGO_ALLOWED_HOSTS`,
-  `DATABASE_URL` (required with DEBUG off) and `CSRF_TRUSTED_ORIGINS`.
+  `DATABASE_URL` (required with DEBUG off), `CORS_ALLOWED_ORIGINS` and
+  `CSRF_TRUSTED_ORIGINS`. The frontend and the API must share a registrable domain, or the
+  `SameSite=Lax` session cookie is not sent.
+- Behind a reverse proxy, set `DRF_NUM_PROXIES`. With several workers, configure a shared
+  cache so login/register throttling counts across processes.
 - The Docker setup in this repository is for local development only (`runserver`,
   DEBUG on); it is not a production image.
 - Configure SMTP or set `DJANGO_EMAIL_BACKEND`.
