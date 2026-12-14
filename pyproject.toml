@@ -8,6 +8,7 @@ dependencies = [
     "dj-database-url~=3.0",
     "Django~=6.1.4",
     "django-cors-headers~=4.9.0",
+    "djangorestframework~=3.18.3",
     "psycopg[binary]~=3.2",
     "python-dotenv~=1.2",
 ]
@@ -20,6 +21,8 @@ dev = [
     "coverage~=7.18",
     # django-stubs releases track Django's minor version: keep in step with Django~=6.1.
     "django-stubs~=6.1.2",
+    # djangorestframework-stubs tracks DRF's minor version: keep in step with DRF.
+    "djangorestframework-stubs~=3.18.2",
     "mypy~=2.4",
     "pre-commit~=4.7",
     "ruff~=0.17.6",
@@ -56,7 +59,7 @@ django_settings_module = "config.settings"
 
 [tool.coverage.run]
 branch = true
-source = ["config", "core"]
+source = ["config", "core", "accounts"]
 omit = ["manage.py", "*/wsgi.py", "*/asgi.py", "*/migrations/*"]
 
 [tool.coverage.report]
