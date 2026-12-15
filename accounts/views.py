@@ -1,6 +1,7 @@
 from django.contrib.auth import authenticate, login, logout
 from django.middleware.csrf import get_token
 from django.utils.decorators import method_decorator
+from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.exceptions import AuthenticationFailed
@@ -88,3 +89,22 @@ class MeView(APIView):
 
     def get(self, request: Request) -> Response:
         return Response(user_payload(request.user))
+
+
+class SessionView(APIView):
+    """Session status: always 200, so a logged-out check logs no browser console error.
+
+    Public and not throttled. The session cookie is still read (default
+    SessionAuthentication), but only the requester's own user is ever returned.
+    ``Cache-Control: no-store`` keeps browsers and proxies from reusing an answer across
+    login and logout.
+    """
+
+    permission_classes = [AllowAny]
+    http_method_names = ['get']
+
+    @method_decorator(never_cache)
+    def get(self, request: Request) -> Response:
+        if request.user.is_authenticated:
+            return Response({'authenticated': True, **user_payload(request.user)})
+        return Response({'authenticated': False, 'user': None})

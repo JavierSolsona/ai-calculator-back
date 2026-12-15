@@ -59,7 +59,7 @@ django_settings_module = "config.settings"
 
 [tool.coverage.run]
 branch = true
-source = ["config", "core", "accounts"]
+source = ["config", "core", "accounts", "operations"]
 omit = ["manage.py", "*/wsgi.py", "*/asgi.py", "*/migrations/*"]
 
 [tool.coverage.report]

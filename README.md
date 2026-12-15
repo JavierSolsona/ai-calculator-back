@@ -120,17 +120,26 @@ With DEBUG off, these default to the safe value. Each can be overridden.
 ```
 config/             Django project (settings, env helpers, root urls, wsgi/asgi)
 core/               Core app; API routes mounted under /api/ (health)
-accounts/           Register, login, logout and current user; mounted under /api/auth/
+accounts/           Register, login, logout, current user and session status; mounted under /api/auth/
+operations/         Calculator operations (store, list, soft delete); mounted under /api/operations/
 docker/             Container entrypoint (applies migrations, then runs the command)
 Dockerfile          Development image (runserver)
 docker-compose.yml  Local stack: PostgreSQL + backend
 ```
 
-Users are Django's built-in `auth.User` (no custom user model, no project migrations):
+Users are Django's built-in `auth.User` (no custom user model):
 `username` and `email` both hold the normalized (trimmed, lower-cased) email, and
 `first_name` holds the display name. Passwords are stored as salted PBKDF2-SHA256 hashes
 (Django's default hasher) and must be at least 16 characters and pass Django's
 similarity, common-password and all-numeric validators.
+
+`operations.Operation` is the first project model (migration
+`operations/migrations/0001_initial.py`). Each row stores one calculation of a user:
+`operand_a`, `operator` (`+ - * /`), `operand_b`, the backend-computed `result`,
+`created_at` and `deleted_at`. Operands allow 15 integer digits and 10 decimal places;
+results are computed with `Decimal` (never `float`) and rounded half-even to 10 decimal
+places. Deleting from the API is a soft delete: `deleted_at` is set and the row is hidden
+from every listing, but stays in the database.
 
 The Django admin is not installed. Add it back (preferably at a non-default path) when it
 is needed.
@@ -145,8 +154,12 @@ is needed.
 | POST | `/api/auth/login/` | Log in with `email` + `password`; starts a session. Throttled |
 | POST | `/api/auth/logout/` | End the session (logged in only) |
 | GET | `/api/auth/me/` | The logged-in user, or 401 |
+| GET | `/api/auth/session/` | Session status, always 200: `{"authenticated": true, "user": {…}}` or `{"authenticated": false, "user": null}`. `Cache-Control: no-store`, not throttled |
+| GET | `/api/operations/` | The logged-in user's non-deleted operations, newest first. Query params: `page`, `page_size` (default 10, max 100), `from` (inclusive) and `to` (exclusive), ISO 8601 datetimes with a timezone offset. Returns `{"operations": […], "count", "page", "page_size", "total_pages"}` |
+| POST | `/api/operations/` | Compute and store `{"operand_a", "operator", "operand_b"}`; returns `201 {"operation": {…}}`. Invalid input (e.g. division by zero) is `400` and nothing is stored |
+| DELETE | `/api/operations/{id}/` | Soft-delete one of the user's operations: `204`, or `404` if unknown, another user's or already deleted |
 
-The full auth contract (bodies, errors, CSRF flow) is in the feature's `api-contract.md`.
+The full contracts (bodies, errors, CSRF flow) are in each feature's `api-contract.md`.
 
 - All endpoints are DRF views that accept and return JSON only (other request content
   types get 415). Errors use DRF's shapes: `{"<field>": ["…"]}` for validation (400) and
@@ -154,7 +167,7 @@ The full auth contract (bodies, errors, CSRF flow) is in the feature's `api-cont
 - Authentication is the Django session cookie. Unauthenticated requests to protected
   endpoints get `401` with `WWW-Authenticate: Session`. CORS allows credentials for the
   origins in `CORS_ALLOWED_ORIGINS` only.
-- Every POST needs CSRF: the `csrftoken` cookie plus an `X-CSRFToken` header (from
+- Every POST and DELETE needs CSRF: the `csrftoken` cookie plus an `X-CSRFToken` header (from
   `GET /api/auth/csrf/`). This also applies to anonymous register and login. Login and
   logout rotate the token.
 - Login and register are throttled per client IP (see the variables above). Over the
@@ -188,7 +201,7 @@ uv run pre-commit run --all-files       # run every pre-commit hook on the whole
 Tool settings (Ruff, mypy, coverage) live in `pyproject.toml`. Editor settings shared with
 the frontend live in `.editorconfig`.
 
-The test suite needs PostgreSQL: the `accounts` tests (DRF `APITestCase`) create users in
+The test suite needs PostgreSQL: the `accounts` and `operations` tests (DRF `APITestCase`) create rows in
 a test database. Start the database with `docker compose up -d db` before running
 `uv run python manage.py test` on the host, or run the tests in the backend container
 (`docker compose exec backend python manage.py test`). Without the database, the test run
