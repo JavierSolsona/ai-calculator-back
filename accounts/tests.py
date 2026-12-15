@@ -635,7 +635,7 @@ class ThrottleTests(AuthTestCase):
     def test_default_rates(self):
         self.assertEqual(
             settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'],
-            {'auth_login': '5/min', 'auth_register': '20/hour'},
+            {'auth_login': '5/min', 'auth_register': '20/hour', 'operations_create': '60/min'},
         )
         self.assertEqual(settings.REST_FRAMEWORK['NUM_PROXIES'], 0)
 
@@ -702,22 +702,39 @@ class SettingsTests(SimpleTestCase):
             **DEBUG_ENV,
             'AUTH_LOGIN_THROTTLE_RATE': ' 10/hour ',
             'AUTH_REGISTER_THROTTLE_RATE': '3/day',
+            'OPERATIONS_CREATE_THROTTLE_RATE': '30/sec',
         }
         rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
-        self.assertEqual(rates, {'auth_login': '10/hour', 'auth_register': '3/day'})
+        self.assertEqual(
+            rates,
+            {'auth_login': '10/hour', 'auth_register': '3/day', 'operations_create': '30/sec'},
+        )
         # Both values are accepted by DRF's own parser.
         throttle = ScopedRateThrottle()
         for rate in rates.values():
             throttle.parse_rate(rate)
 
     def test_blank_throttle_rates_use_the_defaults(self):
-        env = {**DEBUG_ENV, 'AUTH_LOGIN_THROTTLE_RATE': '', 'AUTH_REGISTER_THROTTLE_RATE': '  '}
+        env = {
+            **DEBUG_ENV,
+            'AUTH_LOGIN_THROTTLE_RATE': '',
+            'AUTH_REGISTER_THROTTLE_RATE': '  ',
+            'OPERATIONS_CREATE_THROTTLE_RATE': '',
+        }
         rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
-        self.assertEqual(rates, {'auth_login': '5/min', 'auth_register': '20/hour'})
+        self.assertEqual(
+            rates,
+            {'auth_login': '5/min', 'auth_register': '20/hour', 'operations_create': '60/min'},
+        )
 
     def test_invalid_throttle_rates_fail_at_startup(self):
         invalid = ('5', '/min', 'five/min', '0/min', '-1/min', '5/', '5/week', '5/min/x', '²/min')
-        for name in ('AUTH_LOGIN_THROTTLE_RATE', 'AUTH_REGISTER_THROTTLE_RATE'):
+        names = (
+            'AUTH_LOGIN_THROTTLE_RATE',
+            'AUTH_REGISTER_THROTTLE_RATE',
+            'OPERATIONS_CREATE_THROTTLE_RATE',
+        )
+        for name in names:
             for value in invalid:
                 with self.subTest(name=name, value=value):
                     with self.assertRaisesMessage(ImproperlyConfigured, name):

@@ -96,6 +96,7 @@ git-ignored: never commit it or put real secrets in `.env.example`.
 | `CSRF_TRUSTED_ORIGINS` | DEBUG on: same as `CORS_ALLOWED_ORIGINS`' default; DEBUG off: empty | Comma-separated origins (with scheme) allowed to send unsafe requests (POST…) cross-origin, e.g. the React app. Without it, login/register/logout from the frontend get 403 "Origin checking failed", so set it in production |
 | `AUTH_LOGIN_THROTTLE_RATE` | `5/min` | Login attempts allowed per client IP (`<n>/<sec\|min\|hour\|day>`, `n` ≥ 1). Blank uses the default; an invalid value stops startup with `ImproperlyConfigured` |
 | `AUTH_REGISTER_THROTTLE_RATE` | `20/hour` | Registration attempts allowed per client IP (same format and checks) |
+| `OPERATIONS_CREATE_THROTTLE_RATE` | `60/min` | Operations a logged-in user may create (`POST /api/operations/`), counted per user (same format and checks) |
 | `DRF_NUM_PROXIES` | `0` | Number of trusted reverse proxies in front of Django (≥ 0; a negative value stops startup). With `0`, the client IP is `REMOTE_ADDR` and `X-Forwarded-For` is ignored (clients can fake it). Set it when deployed behind a proxy, otherwise every user shares the proxy's IP for throttling |
 | `DATABASE_URL` | DEBUG on: `postgres://ai_calculator:ai_calculator@localhost:5432/ai_calculator` (the compose `db`). DEBUG off: none, required | PostgreSQL URL, e.g. `postgres://user:pass@host:5432/db` (via `dj-database-url`). With DEBUG off, startup fails if it is unset |
 | `DATABASE_CONN_MAX_AGE` | `0` | Seconds to keep database connections open |
@@ -155,8 +156,8 @@ is needed.
 | POST | `/api/auth/logout/` | End the session (logged in only) |
 | GET | `/api/auth/me/` | The logged-in user, or 401 |
 | GET | `/api/auth/session/` | Session status, always 200: `{"authenticated": true, "user": {…}}` or `{"authenticated": false, "user": null}`. `Cache-Control: no-store`, not throttled |
-| GET | `/api/operations/` | The logged-in user's non-deleted operations, newest first. Query params: `page`, `page_size` (default 10, max 100), `from` (inclusive) and `to` (exclusive), ISO 8601 datetimes with a timezone offset. Returns `{"operations": […], "count", "page", "page_size", "total_pages"}` |
-| POST | `/api/operations/` | Compute and store `{"operand_a", "operator", "operand_b"}`; returns `201 {"operation": {…}}`. Invalid input (e.g. division by zero) is `400` and nothing is stored |
+| GET | `/api/operations/` | The logged-in user's non-deleted operations, newest first. Query params: `page`, `page_size` (default 10, max 100), `from` (inclusive) and `to` (exclusive), ISO 8601 datetimes with a timezone offset. Returns `{"operations": […], "count", "page", "page_size", "total_pages"}`. `Cache-Control: no-store` |
+| POST | `/api/operations/` | Compute and store `{"operand_a", "operator", "operand_b"}`; returns `201 {"operation": {…}}`. Invalid input (e.g. division by zero) is `400` and nothing is stored. Throttled per user (`429`) |
 | DELETE | `/api/operations/{id}/` | Soft-delete one of the user's operations: `204`, or `404` if unknown, another user's or already deleted |
 
 The full contracts (bodies, errors, CSRF flow) are in each feature's `api-contract.md`.
@@ -170,8 +171,8 @@ The full contracts (bodies, errors, CSRF flow) are in each feature's `api-contra
 - Every POST and DELETE needs CSRF: the `csrftoken` cookie plus an `X-CSRFToken` header (from
   `GET /api/auth/csrf/`). This also applies to anonymous register and login. Login and
   logout rotate the token.
-- Login and register are throttled per client IP (see the variables above). Over the
-  limit they return `429` with a `Retry-After` header, which CORS exposes to the
+- Login and register are throttled per client IP, and creating operations per user (see
+  the variables above). Over the limit they return `429` with a `Retry-After` header, which CORS exposes to the
   frontend (`Access-Control-Expose-Headers: Retry-After`). Counters live in Django's cache:
   with the default local-memory cache they are per process and reset on restart, so
   configure a shared cache (e.g. Redis) when running several workers.

@@ -1,11 +1,14 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.test import SimpleTestCase
 from django.urls import reverse
 from rest_framework import serializers
 from rest_framework.test import APIClient, APITestCase
+from rest_framework.throttling import ScopedRateThrottle
 
 from operations.calculator import (
     DIVIDE_BY_ZERO_MESSAGE,
@@ -128,6 +131,8 @@ class OperationsTestCase(APITestCase):
         return User.objects.create_user(username=email, email=email, first_name='Ada')
 
     def setUp(self):
+        # Throttle counters live in the cache: never let them leak between tests.
+        cache.clear()
         self.user = self.create_user()
         self.client.force_login(self.user)
 
@@ -327,6 +332,12 @@ class CreateTests(OperationsTestCase):
 class ListTests(OperationsTestCase):
     def get(self, **params):
         return self.client.get(LIST_URL, params)
+
+    def test_response_is_not_cacheable(self):
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('no-store', response['Cache-Control'])
+        self.assertIn('private', response['Cache-Control'])
 
     def test_empty_list_shape(self):
         response = self.get()
@@ -671,3 +682,43 @@ class CsrfTests(OperationsTestCase):
 
     def test_get_needs_no_token(self):
         self.assertEqual(self.client.get(LIST_URL).status_code, 200)
+
+
+class CreateThrottleTests(OperationsTestCase):
+    def throttle_rate(self, rate):
+        """Patch DRF's throttle rates (bound at import, so override_settings can't)."""
+        return mock.patch.dict(ScopedRateThrottle.THROTTLE_RATES, {'operations_create': rate})
+
+    def valid_post(self, client=None):
+        return self.post({'operand_a': '1', 'operator': '+', 'operand_b': '2'}, client=client)
+
+    def test_create_is_throttled_per_user(self):
+        with self.throttle_rate('2/min'):
+            self.assertEqual(self.valid_post().status_code, 201)
+            self.assertEqual(self.valid_post().status_code, 201)
+            response = self.valid_post()
+            self.assertEqual(response.status_code, 429)
+            self.assertIn('Retry-After', response)
+            # Another user from the same client IP has their own allowance.
+            other = APIClient()
+            other.force_login(self.create_user('grace@example.com'))
+            self.assertEqual(self.valid_post(client=other).status_code, 201)
+        self.assertEqual(Operation.objects.filter(user=self.user).count(), 2)
+
+    def test_list_and_delete_are_not_throttled(self):
+        operation = self.make()
+        with self.throttle_rate('1/min'):
+            self.assertEqual(self.valid_post().status_code, 201)
+            self.assertEqual(self.valid_post().status_code, 429)
+            for _ in range(3):
+                self.assertEqual(self.client.get(LIST_URL).status_code, 200)
+            self.assertEqual(self.client.delete(detail_url(operation.pk)).status_code, 204)
+
+    def test_anonymous_gets_401_not_429(self):
+        self.client.logout()
+        with self.throttle_rate('1/min'):
+            for _ in range(3):
+                self.assertEqual(self.valid_post().status_code, 401)
+
+    def test_default_rate(self):
+        self.assertEqual(ScopedRateThrottle.THROTTLE_RATES['operations_create'], '60/min')

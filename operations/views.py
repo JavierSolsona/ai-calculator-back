@@ -1,7 +1,10 @@
 from django.http import Http404
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import never_cache
 from rest_framework import status
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.throttling import BaseThrottle, ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .models import Operation
@@ -16,7 +19,17 @@ class OperationListCreateView(APIView):
     """
 
     http_method_names = ['get', 'post']
+    # Only POST is throttled (per user, see get_throttles): each call stores a row.
+    throttle_scope = 'operations_create'
 
+    def get_throttles(self) -> list[BaseThrottle]:
+        if self.request.method == 'POST':
+            return [ScopedRateThrottle()]
+        return []
+
+    # no-store: the history must not be reused from a browser or proxy cache after
+    # logout (e.g. shown to the next user of the same browser).
+    @method_decorator(never_cache)
     def get(self, request: Request) -> Response:
         filters = OperationFilterSerializer(data=request.query_params)
         filters.is_valid(raise_exception=True)
