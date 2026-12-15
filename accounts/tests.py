@@ -21,6 +21,7 @@ REGISTER_URL = '/api/auth/register/'
 LOGIN_URL = '/api/auth/login/'
 LOGOUT_URL = '/api/auth/logout/'
 ME_URL = '/api/auth/me/'
+SESSION_URL = '/api/auth/session/'
 HEALTH_URL = '/api/health/'
 
 STRONG_PASSWORD = 'Correct-Horse-Battery-42'
@@ -348,6 +349,77 @@ class MeTests(AuthTestCase):
         self.assertEqual(self.client.post(ME_URL).status_code, 405)
 
 
+class SessionTests(AuthTestCase):
+    ANONYMOUS = {'authenticated': False, 'user': None}
+
+    def test_url_resolves(self):
+        self.assertEqual(reverse('accounts:session'), SESSION_URL)
+
+    def test_anonymous_gets_200_not_401(self):
+        response = self.client.get(SESSION_URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), self.ANONYMOUS)
+        self.assertNotIn('WWW-Authenticate', response)
+
+    def test_logged_in_user_is_returned(self):
+        user = self.create_user(name='Ada Lovelace')
+        self.login()
+        response = self.client.get(SESSION_URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                'authenticated': True,
+                'user': {'id': user.pk, 'name': 'Ada Lovelace', 'email': 'ada@example.com'},
+            },
+        )
+        self.assertNotIn('password', response.content.decode())
+        self.assertNotIn('pbkdf2', response.content.decode())
+
+    def test_after_logout_is_anonymous(self):
+        self.create_user()
+        self.login()
+        self.assertEqual(self.client.post(LOGOUT_URL).status_code, 204)
+        self.assertEqual(self.client.get(SESSION_URL).json(), self.ANONYMOUS)
+
+    def test_inactive_user_session_is_anonymous(self):
+        user = self.create_user()
+        self.client.force_login(user)
+        user.is_active = False
+        user.save()
+        self.assertEqual(self.client.get(SESSION_URL).json(), self.ANONYMOUS)
+
+    def test_response_is_not_cacheable(self):
+        for logged_in in (False, True):
+            with self.subTest(logged_in=logged_in):
+                if logged_in:
+                    self.client.force_login(self.create_user())
+                response = self.client.get(SESSION_URL)
+                self.assertIn('no-store', response['Cache-Control'])
+
+    def test_other_methods_are_rejected(self):
+        self.client.force_login(self.create_user())
+        for method in ('post', 'put', 'patch', 'delete'):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(SESSION_URL)
+                self.assertEqual(response.status_code, 405)
+                self.assertEqual(response['Allow'], 'GET')
+
+    def test_anonymous_post_is_405(self):
+        self.assertEqual(self.client.post(SESSION_URL).status_code, 405)
+
+    def test_not_throttled(self):
+        with throttle_rates(auth_login='1/min', auth_register='1/min'):
+            for _ in range(30):
+                self.assertEqual(self.client.get(SESSION_URL).status_code, 200)
+
+    def test_needs_no_csrf_token(self):
+        client = APIClient(enforce_csrf_checks=True)
+        self.assertEqual(client.get(SESSION_URL).json(), self.ANONYMOUS)
+        client.force_login(self.create_user())
+        self.assertTrue(client.get(SESSION_URL).json()['authenticated'])
+
+
 class CsrfTests(AuthTestCase):
     def setUp(self):
         super().setUp()
@@ -563,7 +635,7 @@ class ThrottleTests(AuthTestCase):
     def test_default_rates(self):
         self.assertEqual(
             settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'],
-            {'auth_login': '5/min', 'auth_register': '20/hour'},
+            {'auth_login': '5/min', 'auth_register': '20/hour', 'operations_create': '60/min'},
         )
         self.assertEqual(settings.REST_FRAMEWORK['NUM_PROXIES'], 0)
 
@@ -630,22 +702,39 @@ class SettingsTests(SimpleTestCase):
             **DEBUG_ENV,
             'AUTH_LOGIN_THROTTLE_RATE': ' 10/hour ',
             'AUTH_REGISTER_THROTTLE_RATE': '3/day',
+            'OPERATIONS_CREATE_THROTTLE_RATE': '30/sec',
         }
         rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
-        self.assertEqual(rates, {'auth_login': '10/hour', 'auth_register': '3/day'})
+        self.assertEqual(
+            rates,
+            {'auth_login': '10/hour', 'auth_register': '3/day', 'operations_create': '30/sec'},
+        )
         # Both values are accepted by DRF's own parser.
         throttle = ScopedRateThrottle()
         for rate in rates.values():
             throttle.parse_rate(rate)
 
     def test_blank_throttle_rates_use_the_defaults(self):
-        env = {**DEBUG_ENV, 'AUTH_LOGIN_THROTTLE_RATE': '', 'AUTH_REGISTER_THROTTLE_RATE': '  '}
+        env = {
+            **DEBUG_ENV,
+            'AUTH_LOGIN_THROTTLE_RATE': '',
+            'AUTH_REGISTER_THROTTLE_RATE': '  ',
+            'OPERATIONS_CREATE_THROTTLE_RATE': '',
+        }
         rates = load_settings(env).REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']
-        self.assertEqual(rates, {'auth_login': '5/min', 'auth_register': '20/hour'})
+        self.assertEqual(
+            rates,
+            {'auth_login': '5/min', 'auth_register': '20/hour', 'operations_create': '60/min'},
+        )
 
     def test_invalid_throttle_rates_fail_at_startup(self):
         invalid = ('5', '/min', 'five/min', '0/min', '-1/min', '5/', '5/week', '5/min/x', '²/min')
-        for name in ('AUTH_LOGIN_THROTTLE_RATE', 'AUTH_REGISTER_THROTTLE_RATE'):
+        names = (
+            'AUTH_LOGIN_THROTTLE_RATE',
+            'AUTH_REGISTER_THROTTLE_RATE',
+            'OPERATIONS_CREATE_THROTTLE_RATE',
+        )
+        for name in names:
             for value in invalid:
                 with self.subTest(name=name, value=value):
                     with self.assertRaisesMessage(ImproperlyConfigured, name):

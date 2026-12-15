@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     # Local apps
     'core',
     'accounts',
+    'operations',
 ]
 
 MIDDLEWARE = [
@@ -212,12 +213,14 @@ REST_FRAMEWORK = {
     # JSON only: no browsable API, so no templates or static files.
     'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
     'DEFAULT_PARSER_CLASSES': ['rest_framework.parsers.JSONParser'],
-    # No default throttle classes: only login and register are throttled (per view).
+    # No default throttle classes: only login, register (per client IP) and creating
+    # operations (per user) are throttled, per view.
     # Rates look like '5/min' or '20/hour' (checked at startup; blank uses the
     # default). Counters live in the default cache.
     'DEFAULT_THROTTLE_RATES': {
         'auth_login': env_throttle_rate('AUTH_LOGIN_THROTTLE_RATE', '5/min'),
         'auth_register': env_throttle_rate('AUTH_REGISTER_THROTTLE_RATE', '20/hour'),
+        'operations_create': env_throttle_rate('OPERATIONS_CREATE_THROTTLE_RATE', '60/min'),
     },
     # Number of trusted reverse proxies in front of Django. With 0, clients are
     # identified by REMOTE_ADDR and X-Forwarded-For (which clients can fake) is ignored.
