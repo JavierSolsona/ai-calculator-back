@@ -1,10 +1,14 @@
+import importlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest import mock
 
+from django.apps import apps as global_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.test import SimpleTestCase
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework import serializers
 from rest_framework.test import APIClient, APITestCase
@@ -12,18 +16,23 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from operations.calculator import (
     DIVIDE_BY_ZERO_MESSAGE,
+    INVALID_EXPRESSION_MESSAGE,
     OUT_OF_RANGE_MESSAGE,
-    compute,
+    TOO_FEW_NUMBERS_MESSAGE,
+    TOO_LONG_MESSAGE,
+    TOO_MANY_NUMBERS_MESSAGE,
+    UNBALANCED_PARENTHESES_MESSAGE,
+    evaluate,
     format_decimal,
 )
-from operations.models import Operation
+from operations.models import EXPRESSION_MAX_LENGTH, Operation
 
 LIST_URL = '/api/operations/'
 CSRF_URL = '/api/auth/csrf/'
 NOT_AUTHENTICATED = {'detail': 'Authentication credentials were not provided.'}
 NOT_FOUND = {'detail': 'Not found.'}
 INVALID_PAGE = {'detail': 'Invalid page.'}
-OPERATION_KEYS = {'id', 'operand_a', 'operator', 'operand_b', 'result', 'created_at'}
+OPERATION_KEYS = {'id', 'expression', 'result', 'created_at'}
 
 
 def detail_url(pk):
@@ -40,74 +49,300 @@ class UrlTests(SimpleTestCase):
         self.assertEqual(reverse('operations:detail', args=[1]), detail_url(1))
 
 
-class ComputeTests(SimpleTestCase):
-    def assert_computes(self, a, op, b, expected):
-        result = compute(d(a), op, d(b))
-        self.assertEqual(format_decimal(result), expected)
+MAX_INT = '999999999999999'  # 15 integer digits: the largest whole number allowed.
+BIGGEST = '999999999999999.9999999999'  # The largest number allowed.
 
-    def test_operators(self):
-        cases = [
-            ('2', '+', '3', '5'),
-            ('2', '-', '3', '-1'),
-            ('-4', '*', '2.5', '-10'),
-            ('7', '/', '2', '3.5'),
-            ('-1.5', '+', '-1.5', '-3'),
-            ('0.1', '+', '0.2', '0.3'),
-            ('10', '/', '3', '3.3333333333'),
-            ('2', '/', '3', '0.6666666667'),
-            ('-2', '/', '3', '-0.6666666667'),
-            ('0.00001', '*', '0.00001', '0.0000000001'),
-            ('0.000001', '*', '0.00001', '0'),
-            ('0.0000000001', '/', '0.0000000001', '1'),
-        ]
-        for a, op, b, expected in cases:
-            with self.subTest(f'{a} {op} {b}'):
-                self.assert_computes(a, op, b, expected)
 
-    def test_largest_operands_fit_the_result(self):
-        biggest = d('999999999999999.9999999999')
-        for op, b in (('*', biggest), ('/', d('0.0000000001')), ('+', biggest)):
-            with self.subTest(op=op):
-                self.assertLess(compute(biggest, op, b).adjusted(), 30)
+class EvaluateTests(SimpleTestCase):
+    def result(self, text):
+        return format_decimal(evaluate(text)[1])
 
-    def test_rounding_is_half_even_to_10_places(self):
-        self.assertEqual(compute(d('0.00000000005'), '+', d('0')), d('0E-10'))
-        self.assertEqual(compute(d('0.00000000015'), '+', d('0')), d('0.0000000002'))
-        self.assertEqual(compute(d('0.00000000025'), '+', d('0')), d('0.0000000002'))
+    def assert_results(self, cases):
+        for text, expected in cases:
+            with self.subTest(text):
+                self.assertEqual(self.result(text), expected)
+
+    def assert_error(self, text, message, field='expression'):
+        with self.assertRaises(serializers.ValidationError) as ctx:
+            evaluate(text)
+        self.assertEqual(ctx.exception.detail, {field: [message]})
+
+    def assert_errors(self, texts, message, field='expression'):
+        for text in texts:
+            with self.subTest(text):
+                self.assert_error(text, message, field)
+
+    def test_single_operations(self):
+        self.assert_results(
+            [
+                ('2 + 3', '5'),
+                ('2 - 3', '-1'),
+                ('-4 * 2.5', '-10'),
+                ('7 / 2', '3.5'),
+                ('-1.5 + -1.5', '-3'),
+                ('0.1 + 0.2', '0.3'),
+                ('10 / 3', '3.3333333333'),
+                ('2 / 3', '0.6666666667'),
+                ('-2 / 3', '-0.6666666667'),
+                ('0.00001 * 0.00001', '0.0000000001'),
+                ('0.000001 * 0.00001', '0'),
+                ('0.0000000001 / 0.0000000001', '1'),
+            ]
+        )
+
+    def test_precedence_and_associativity(self):
+        self.assert_results(
+            [
+                ('2 + 3 * 4', '14'),
+                ('2 * 3 + 4', '10'),
+                ('10 - 4 - 3', '3'),
+                ('100 / 10 / 5', '2'),
+                ('8 / 4 * 2', '4'),
+                ('2 - 3 + 4', '3'),
+                ('1 + 2 * 3 - 4 / 2', '5'),
+            ]
+        )
+
+    def test_parentheses(self):
+        self.assert_results(
+            [
+                ('(2 + 3) * 4', '20'),
+                ('((1 + 2) * (3 + 4)) / 7', '3'),
+                ('((5)) + 1', '6'),
+                ('(7 + 5) * 2 - 4 / 2', '22'),
+                ('10 - (4 - 3)', '9'),
+                ('100 / (10 / 5)', '50'),
+                ('(((((1 + 2)))))  * 3', '9'),
+            ]
+        )
+
+    def test_deep_nesting_within_the_length_limit(self):
+        depth = 120
+        text = '(' * depth + '1 + 2' + ')' * depth
+        self.assertLessEqual(len(text), EXPRESSION_MAX_LENGTH)
+        self.assertEqual(evaluate(text), (text, d('3')))
+
+    def test_number_count(self):
+        self.assert_results(
+            [
+                ('1 + 2 + 3 + 4 + 5', '15'),
+                ('(1 + 2) * (3 - -4) / -5', '-4.2'),
+                ('((((1 + 2) + 3) + 4) + 5)', '15'),
+            ]
+        )
+        self.assert_errors(
+            ['1 + 2 + 3 + 4 + 5 + 6', '(1 + 2) * (3 + 4) * (5 + 6)'],
+            TOO_MANY_NUMBERS_MESSAGE,
+        )
+        self.assert_errors(['5', '(5)', '-5', '((-5))', '0'], TOO_FEW_NUMBERS_MESSAGE)
+
+    def test_unary_minus(self):
+        self.assert_results(
+            [
+                ('-3 + 2', '-1'),
+                ('2 * -3', '-6'),
+                ('5 - -2', '7'),
+                ('2 * - 3', '-6'),
+                ('(-3 + 1) * 2', '-4'),
+                ('-0.5 - -0.5', '0'),
+            ]
+        )
+        self.assert_errors(
+            ['-(2) + 1', '+3 + 1', '--3 + 1', '2 + +3', '2 - --3', '2 * -', '-'],
+            INVALID_EXPRESSION_MESSAGE,
+        )
+
+    def test_unbalanced_parentheses(self):
+        self.assert_errors(
+            ['(2 + 3', '2 + 3)', '((2 + 3) * 4', '(2 + 3)) * 4', '(2 +', '((', '(2) * (3 +'],
+            UNBALANCED_PARENTHESES_MESSAGE,
+        )
+        # Balanced but incomplete: a syntax error, not an unbalanced one.
+        self.assert_errors(['(2) +', '(1 + 2) * 3 -'], INVALID_EXPRESSION_MESSAGE)
+
+    def test_syntax_errors(self):
+        self.assert_errors(
+            [
+                ')(',
+                '()',
+                '() + 1',
+                '2 + ()',
+                '2(3)',
+                '(2)(3)',
+                '(2)3',
+                '(2(3)) + 1',
+                '(2 3) + 1',
+                '2 3',
+                '1.2.3 + 1',
+                '2 +',
+                '* 2',
+                '2 + * 3',
+                '2 ** 3',
+                '',
+                '   ',
+                'abc',
+                '2 + x',
+                '1e5 + 1',
+                '2,5 + 1',
+                '2 × 3',
+                '2 ÷ 3',
+                '2 − 3',
+                '2 % 3',
+                '2 ^ 3',
+                '.',
+                '. + 1',
+                'NaN + 1',
+                'Infinity + 1',
+                '２ + 3',  # Full-width digit: only ASCII 0-9 are numbers.
+                '٣ + 1',  # Arabic-Indic digit.
+            ],
+            INVALID_EXPRESSION_MESSAGE,
+        )
+
+    def test_number_forms(self):
+        self.assertEqual(evaluate('5. + .5'), ('5 + 0.5', d('5.5')))
+        self.assertEqual(evaluate('007 * 2.50'), ('7 * 2.5', d('17.5')))
+
+    def test_whitespace_is_ignored(self):
+        self.assertEqual(evaluate('\t(2+3)\n*4 '), ('(2 + 3) * 4', d('20')))
 
     def test_division_by_zero(self):
-        for zero in ('0', '-0', '0.0000000000'):
-            with self.subTest(zero=zero):
-                with self.assertRaises(serializers.ValidationError) as ctx:
-                    compute(d('1'), '/', d(zero))
-                self.assertEqual(ctx.exception.detail, {'operand_b': [DIVIDE_BY_ZERO_MESSAGE]})
+        self.assert_errors(
+            [
+                '1 / 0',
+                '1 / -0',
+                '5 / 0.000',
+                '1 / 0.0000000000',
+                '5 / (2 - 2)',
+                '1 + 2 / (3 * 0)',
+                '(1 / 0) * 0',
+            ],
+            DIVIDE_BY_ZERO_MESSAGE,
+        )
+
+    def test_number_limits(self):
+        self.assert_error(
+            '1' * 16 + ' + 1',
+            'Ensure that there are no more than 15 digits before the decimal point.',
+        )
+        self.assert_error(
+            '1 + 0.00000000001', 'Ensure that there are no more than 10 decimal places.'
+        )
+        self.assert_error(
+            '1 + -' + '1' * 16 + '.' + '1' * 10,
+            'Ensure that there are no more than 25 digits in total.',
+        )
+        # Leading zeros do not count.
+        self.assertEqual(self.result('000' + MAX_INT + ' + 0'), MAX_INT)
+
+    def test_largest_numbers_are_accepted(self):
+        self.assertEqual(self.result(f'{BIGGEST} + -0.0000000001'), '999999999999999.9999999998')
+        # (1e15 - 1e-10)² = 1e30 - 2e5 + 1e-20, rounded to 10 places.
+        self.assertEqual(self.result(f'{BIGGEST} * {BIGGEST}'), '9' * 24 + '800000')
+
+    def test_only_the_final_result_is_rounded(self):
+        self.assert_results(
+            [
+                ('1 / 3 * 3', '1'),
+                ('2 / 3 * 3', '2'),
+                ('1 / 3 + 1 / 3 + 1', '1.6666666667'),
+                ('10 / 3 * 3 / 10', '1'),
+                ('10 / 3', '3.3333333333'),
+                ('2 / 3', '0.6666666667'),
+                ('0.0000000001 / 3 * 3', '0.0000000001'),
+            ]
+        )
+
+    def test_rounding_is_half_even_to_10_places(self):
+        self.assert_results(
+            [
+                ('0.0000000001 / 2', '0'),  # 0.00000000005 -> 0
+                ('0.0000000003 / 2', '0.0000000002'),  # 0.00000000015 -> ...2
+                ('0.0000000005 / 2', '0.0000000002'),  # 0.00000000025 -> ...2
+                ('0.0000000007 / 2', '0.0000000004'),  # 0.00000000035 -> ...4
+            ]
+        )
 
     def test_negative_zero_is_normalized(self):
-        for a, op, b in (('-1', '*', '0'), ('0', '/', '-5'), ('-0', '+', '-0')):
-            with self.subTest(f'{a} {op} {b}'):
-                result = compute(d(a), op, d(b))
+        for text in ('-1 * 0', '0 / -5', '-0 + -0', '-0.0000000001 / 3'):
+            with self.subTest(text):
+                result = evaluate(text)[1]
                 self.assertFalse(result.is_signed())
                 self.assertEqual(format_decimal(result), '0')
 
     def test_out_of_range(self):
-        for a, op, b in (
-            ('1E+30', '+', '0'),
-            ('1E+29', '*', '10'),
-            ('1E+55', '*', '1E+55'),
-            ('999999999999999999999999999999.99999999999', '+', '0'),
-        ):
-            with self.subTest(f'{a} {op} {b}'):
-                with self.assertRaises(serializers.ValidationError) as ctx:
-                    compute(d(a), op, d(b))
-                self.assertEqual(ctx.exception.detail, {'non_field_errors': [OUT_OF_RANGE_MESSAGE]})
+        self.assert_errors(
+            [
+                f'{MAX_INT} * {MAX_INT} * {MAX_INT}',
+                f'{MAX_INT} / 0.0000000001 / 0.0000000001',
+                f'{MAX_INT} * {MAX_INT} * 1000',
+            ],
+            OUT_OF_RANGE_MESSAGE,
+            field='non_field_errors',
+        )
+
+    # MAX_INT * 1e15 (written as 1e14 * 10: 1e15 has 16 digits) has 30 integer digits.
+    SHIFTED = f'{MAX_INT} * 100000000000000 * 10'
 
     def test_largest_result_fits(self):
-        result = compute(d('999999999999999999999999999999.9999999999'), '+', d('0'))
-        self.assertEqual(format_decimal(result), '999999999999999999999999999999.9999999999')
+        # 30 nines and 10 decimal nines: exactly the largest value the column holds.
+        self.assertEqual(self.result(f'{self.SHIFTED} + {BIGGEST}'), '9' * 30 + '.' + '9' * 10)
 
-    def test_unknown_operator(self):
-        with self.assertRaises(ValueError):
-            compute(d('1'), '%', d('2'))
+    def test_just_above_the_largest_result(self):
+        self.assert_error(
+            f'{self.SHIFTED} + {MAX_INT} + 1', OUT_OF_RANGE_MESSAGE, field='non_field_errors'
+        )
+
+    def test_rounding_up_out_of_range(self):
+        # BIGGEST² + 199999.9999999999 = 1e30 - 1e-10 + 1e-20; adding 5e-11 keeps it below
+        # 1e30 (fits before rounding) but it rounds up to 1e30, which does not fit.
+        self.assert_error(
+            f'{BIGGEST} * {BIGGEST} + 199999.9999999999 + 0.0000000001 / 2',
+            OUT_OF_RANGE_MESSAGE,
+            field='non_field_errors',
+        )
+
+    def test_canonical_form(self):
+        cases = [
+            (' ( 2.50+3 )*4/-1 ', '(2.5 + 3) * 4 / -1'),
+            ('(7+5)*2-4/2', '(7 + 5) * 2 - 4 / 2'),
+            ('((5))+1', '((5)) + 1'),
+            ('5--2', '5 - -2'),
+            ('-0 + .5', '0 + 0.5'),
+            ('2*-3.000', '2 * -3'),
+            ('0.1000000000 + 007.', '0.1 + 7'),
+        ]
+        for text, canonical in cases:
+            with self.subTest(text):
+                self.assertEqual(evaluate(text)[0], canonical)
+
+    def test_canonical_form_round_trips(self):
+        for text in (
+            ' ( 2.50+3 )*4/-1 ',
+            '10 - (4 - 3) - -2',
+            '((1 + 2) * (3 + 4)) / 7',
+            '1 / 3 * 3',
+            '-.5 * (2 - (3 / 7))',
+        ):
+            with self.subTest(text):
+                canonical, result = evaluate(text)
+                self.assertEqual(evaluate(canonical), (canonical, result))
+
+    def test_length_limit(self):
+        padding = EXPRESSION_MAX_LENGTH - len('1 + 2')
+        exactly = ' ' * padding + '1 + 2'
+        self.assertEqual(len(exactly), 255)
+        self.assertEqual(evaluate(exactly), ('1 + 2', d('3')))
+        self.assert_error(' ' + exactly, TOO_LONG_MESSAGE)
+        self.assertEqual(TOO_LONG_MESSAGE, 'Ensure this field has no more than 255 characters.')
+
+    def test_canonical_form_longer_than_the_limit_is_rejected(self):
+        # 254 characters typed, but ".1+2" becomes "0.1 + 2" (3 characters more): the
+        # canonical text would have 257 characters.
+        depth = 125
+        text = '(' * depth + '.1+2' + ')' * depth
+        self.assertLessEqual(len(text), EXPRESSION_MAX_LENGTH)
+        self.assert_error(text, TOO_LONG_MESSAGE)
 
     def test_format_decimal(self):
         cases = {
@@ -139,13 +374,9 @@ class OperationsTestCase(APITestCase):
     def post(self, data, client=None, **kwargs):
         return (client or self.client).post(LIST_URL, data, format='json', **kwargs)
 
-    def make(self, user=None, created_at=None, a='1', op='+', b='2', result='3', deleted=False):
+    def make(self, user=None, created_at=None, expression='1 + 2', result='3', deleted=False):
         operation = Operation.objects.create(
-            user=user or self.user,
-            operand_a=d(a),
-            operator=op,
-            operand_b=d(b),
-            result=d(result),
+            user=user or self.user, expression=expression, result=d(result)
         )
         updates = {}
         if created_at is not None:
@@ -160,45 +391,60 @@ class OperationsTestCase(APITestCase):
 
 class CreateTests(OperationsTestCase):
     def test_creates_and_returns_201(self):
-        response = self.post({'operand_a': '10', 'operator': '/', 'operand_b': '3'})
+        response = self.post({'expression': '(2 + 3) * 4'})
         self.assertEqual(response.status_code, 201, response.content)
         body = response.json()
         self.assertEqual(set(body), {'operation'})
         operation = Operation.objects.get()
         self.assertEqual(set(body['operation']), OPERATION_KEYS)
         self.assertEqual(body['operation']['id'], operation.pk)
-        self.assertEqual(body['operation']['operand_a'], '10')
-        self.assertEqual(body['operation']['operator'], '/')
-        self.assertEqual(body['operation']['operand_b'], '3')
-        self.assertEqual(body['operation']['result'], '3.3333333333')
+        self.assertEqual(body['operation']['expression'], '(2 + 3) * 4')
+        self.assertEqual(body['operation']['result'], '20')
         self.assertTrue(body['operation']['created_at'].endswith('Z'))
         self.assertEqual(operation.user, self.user)
         self.assertIsNone(operation.deleted_at)
-        self.assertEqual(operation.result, d('3.3333333333'))
+        self.assertEqual(operation.expression, '(2 + 3) * 4')
+        self.assertEqual(operation.result, d('20'))
+        # Legacy two-number columns stay empty on new rows.
+        self.assertIsNone(operation.operand_a)
+        self.assertIsNone(operation.operator)
+        self.assertIsNone(operation.operand_b)
 
-    def test_numbers_and_strings_are_accepted(self):
+    def test_results(self):
         cases = [
-            ({'operand_a': 0.1, 'operator': '+', 'operand_b': 0.2}, '0.3'),
-            ({'operand_a': 12, 'operator': '*', 'operand_b': '3'}, '36'),
-            ({'operand_a': '-2.5', 'operator': '-', 'operand_b': '-2.5'}, '0'),
-            ({'operand_a': ' 50 ', 'operator': '*', 'operand_b': '2'}, '100'),
+            ('10 / 3', '3.3333333333'),
+            ('2 + 3 * 4', '14'),
+            ('(7 + 5) * 2 - 4 / 2', '22'),
+            ('1 / 3 * 3', '1'),
+            ('-3 + 2', '-1'),
+            ('-1 * 0', '0'),
+            ('0.1 + 0.2', '0.3'),
         ]
-        for data, expected in cases:
-            with self.subTest(data=data):
-                response = self.post(data)
+        for expression, expected in cases:
+            with self.subTest(expression):
+                response = self.post({'expression': expression})
                 self.assertEqual(response.status_code, 201, response.content)
-                self.assertEqual(response.json()['operation']['result'], expected)
+                operation = response.json()['operation']
+                self.assertEqual(
+                    (operation['expression'], operation['result']), (expression, expected)
+                )
 
-    def test_operand_limits_accepted(self):
-        response = self.post(
-            {
-                'operand_a': '999999999999999.9999999999',
-                'operator': '+',
-                'operand_b': '-0.0000000001',
-            }
-        )
+    def test_canonical_expression_is_stored_and_echoed(self):
+        response = self.post({'expression': ' (2.50+3)*4 '})
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['operation']['expression'], '(2.5 + 3) * 4')
+        self.assertEqual(response.json()['operation']['result'], '22')
+        self.assertEqual(Operation.objects.get().expression, '(2.5 + 3) * 4')
+
+    def test_number_limits_accepted(self):
+        response = self.post({'expression': '999999999999999.9999999999 + -0.0000000001'})
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual(response.json()['operation']['result'], '999999999999999.9999999998')
+
+    def test_five_numbers_accepted(self):
+        response = self.post({'expression': '(1 + 2) * (3 - -4) / -5'})
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['operation']['result'], '-4.2')
 
     def assert_rejected(self, data, expected):
         response = self.post(data)
@@ -206,88 +452,95 @@ class CreateTests(OperationsTestCase):
         self.assertEqual(response.json(), expected)
         self.assertFalse(Operation.objects.exists())
 
-    def test_exponent_input_is_accepted_and_echoed_plainly(self):
-        response = self.post({'operand_a': '1e5', 'operator': '+', 'operand_b': '2.50'})
+    def assert_expression_rejected(self, expression, message, field='expression'):
+        self.assert_rejected({'expression': expression}, {field: [message]})
+
+    def test_expression_errors_are_rejected_and_not_stored(self):
+        cases = [
+            ('8 / 0', DIVIDE_BY_ZERO_MESSAGE),
+            ('5 / (2 - 2)', DIVIDE_BY_ZERO_MESSAGE),
+            ('1 + 2 + 3 + 4 + 5 + 6', TOO_MANY_NUMBERS_MESSAGE),
+            ('5', TOO_FEW_NUMBERS_MESSAGE),
+            ('(5)', TOO_FEW_NUMBERS_MESSAGE),
+            ('(2 + 3', UNBALANCED_PARENTHESES_MESSAGE),
+            ('2 + 3)', UNBALANCED_PARENTHESES_MESSAGE),
+            ('()', INVALID_EXPRESSION_MESSAGE),
+            ('2(3)', INVALID_EXPRESSION_MESSAGE),
+            ('2 +', INVALID_EXPRESSION_MESSAGE),
+            ('1e5 + 1', INVALID_EXPRESSION_MESSAGE),
+            ('2 × 3', INVALID_EXPRESSION_MESSAGE),
+            ('abc', INVALID_EXPRESSION_MESSAGE),
+            (
+                '1' * 16 + ' + 1',
+                'Ensure that there are no more than 15 digits before the decimal point.',
+            ),
+            ('1 + 0.00000000001', 'Ensure that there are no more than 10 decimal places.'),
+            (
+                '1' * 16 + '.' + '1' * 10 + ' + 1',
+                'Ensure that there are no more than 25 digits in total.',
+            ),
+        ]
+        for expression, message in cases:
+            with self.subTest(expression):
+                self.assert_expression_rejected(expression, message)
+
+    def test_out_of_range_is_a_non_field_error(self):
+        self.assert_expression_rejected(
+            '999999999999999 * 999999999999999 * 999999999999999',
+            OUT_OF_RANGE_MESSAGE,
+            field='non_field_errors',
+        )
+
+    def test_length_limit_applies_after_trimming(self):
+        padded = ' ' * 300 + '1 + 2' + ' ' * 300
+        response = self.post({'expression': padded})
         self.assertEqual(response.status_code, 201, response.content)
-        operation = response.json()['operation']
-        self.assertEqual(
-            (operation['operand_a'], operation['operand_b'], operation['result']),
-            ('100000', '2.5', '100002.5'),
-        )
+        self.assertEqual(response.json()['operation']['expression'], '1 + 2')
 
-    def test_null_operand_message(self):
-        self.assert_rejected(
-            {'operand_a': None, 'operator': '+', 'operand_b': '1'},
-            {'operand_a': ['This field may not be null.']},
-        )
+    def test_255_characters_accepted(self):
+        expression = '1 +' + ' ' * (EXPRESSION_MAX_LENGTH - 5) + ' 2'
+        self.assertEqual(len(expression), EXPRESSION_MAX_LENGTH)
+        response = self.post({'expression': expression})
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['operation']['expression'], '1 + 2')
 
-    def test_division_by_zero_is_rejected_and_not_stored(self):
-        self.assert_rejected(
-            {'operand_a': '8', 'operator': '/', 'operand_b': '0'},
-            {'operand_b': [DIVIDE_BY_ZERO_MESSAGE]},
-        )
+    def test_256_characters_rejected(self):
+        expression = '1 +' + ' ' * (EXPRESSION_MAX_LENGTH - 4) + ' 2'
+        self.assertEqual(len(expression), EXPRESSION_MAX_LENGTH + 1)
+        self.assert_expression_rejected(expression, TOO_LONG_MESSAGE)
 
-    def test_invalid_operator(self):
-        self.assert_rejected(
-            {'operand_a': '8', 'operator': '%', 'operand_b': '1'},
-            {'operator': ['"%" is not a valid choice.']},
-        )
+    def test_missing_expression(self):
+        self.assert_rejected({}, {'expression': ['This field is required.']})
 
-    def test_invalid_numbers(self):
-        for value in ('abc', '', 'NaN', 'nan', 'Infinity', '-inf', True, None, [1]):
+    def test_null_expression(self):
+        self.assert_rejected({'expression': None}, {'expression': ['This field may not be null.']})
+
+    def test_blank_expression(self):
+        for value in ('', '   '):
             with self.subTest(value=value):
-                response = self.post({'operand_a': value, 'operator': '+', 'operand_b': '1'})
-                self.assertEqual(response.status_code, 400, response.content)
-                self.assertIn('operand_a', response.json())
-        self.assertFalse(Operation.objects.exists())
+                self.assert_rejected(
+                    {'expression': value}, {'expression': ['This field may not be blank.']}
+                )
 
-    def test_non_numeric_message(self):
+    def test_non_string_expression(self):
+        for value in (5, 2.5, True, [1, '+', 2], {'a': 1}):
+            with self.subTest(value=value):
+                self.assert_rejected({'expression': value}, {'expression': ['Not a valid string.']})
+
+    def test_legacy_body_is_rejected(self):
         self.assert_rejected(
-            {'operand_a': 'abc', 'operator': '+', 'operand_b': '1'},
-            {'operand_a': ['A valid number is required.']},
-        )
-
-    def test_too_many_integer_digits(self):
-        self.assert_rejected(
-            {'operand_a': '1' * 16, 'operator': '+', 'operand_b': '1'},
-            {
-                'operand_a': [
-                    'Ensure that there are no more than 15 digits before the decimal point.'
-                ]
-            },
-        )
-
-    def test_too_many_decimal_places(self):
-        self.assert_rejected(
-            {'operand_a': '1', 'operator': '+', 'operand_b': '0.00000000001'},
-            {'operand_b': ['Ensure that there are no more than 10 decimal places.']},
-        )
-
-    def test_too_many_total_digits(self):
-        self.assert_rejected(
-            {'operand_a': '1' * 16 + '.' + '1' * 10, 'operator': '+', 'operand_b': '1'},
-            {'operand_a': ['Ensure that there are no more than 25 digits in total.']},
-        )
-
-    def test_missing_fields(self):
-        response = self.post({})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            response.json(),
-            {
-                'operand_a': ['This field is required.'],
-                'operator': ['This field is required.'],
-                'operand_b': ['This field is required.'],
-            },
+            {'operand_a': '1', 'operator': '+', 'operand_b': '2'},
+            {'expression': ['This field is required.']},
         )
 
     def test_extra_fields_are_ignored(self):
         other = self.create_user('grace@example.com')
         response = self.post(
             {
-                'operand_a': '1',
-                'operator': '+',
-                'operand_b': '1',
+                'expression': '1 + 1',
+                'operand_a': '5',
+                'operator': '*',
+                'operand_b': '5',
                 'result': '999',
                 'user': other.pk,
                 'deleted_at': '2026-01-01T00:00:00Z',
@@ -298,10 +551,13 @@ class CreateTests(OperationsTestCase):
         self.assertEqual(operation.result, d('2'))
         self.assertEqual(operation.user, self.user)
         self.assertIsNone(operation.deleted_at)
+        self.assertIsNone(operation.operand_a)
+        self.assertIsNone(operation.operator)
+        self.assertIsNone(operation.operand_b)
 
     def test_anonymous_gets_401(self):
         self.client.logout()
-        response = self.post({'operand_a': '1', 'operator': '+', 'operand_b': '1'})
+        response = self.post({'expression': '1 + 1'})
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json(), NOT_AUTHENTICATED)
         self.assertEqual(response['WWW-Authenticate'], 'Session')
@@ -310,7 +566,7 @@ class CreateTests(OperationsTestCase):
     def test_form_encoded_body_returns_415(self):
         response = self.client.post(
             LIST_URL,
-            'operand_a=1&operator=%2B&operand_b=1',
+            'expression=1+%2B+1',
             content_type='application/x-www-form-urlencoded',
         )
         self.assertEqual(response.status_code, 415)
@@ -366,32 +622,40 @@ class ListTests(OperationsTestCase):
     def test_operation_representation(self):
         operation = self.make(
             created_at=datetime(2026, 12, 14, 10, 15, 30, 123456, tzinfo=UTC),
-            a='10',
-            op='/',
-            b='3',
-            result='3.3333333333',
+            expression='(7 + 5) * 2 - 4 / 2',
+            result='22',
         )
         self.assertEqual(
             self.get().json()['operations'][0],
             {
                 'id': operation.pk,
-                'operand_a': '10',
-                'operator': '/',
-                'operand_b': '3',
-                'result': '3.3333333333',
+                'expression': '(7 + 5) * 2 - 4 / 2',
+                'result': '22',
                 'created_at': '2026-12-14T10:15:30.123456Z',
             },
         )
+
+    def test_legacy_columns_are_not_returned(self):
+        Operation.objects.create(
+            user=self.user,
+            expression='10 / 3',
+            operand_a=d('10'),
+            operator='/',
+            operand_b=d('3'),
+            result=d('3.3333333333'),
+        )
+        operation = self.get().json()['operations'][0]
+        self.assertEqual(set(operation), OPERATION_KEYS)
+        self.assertEqual(operation['expression'], '10 / 3')
 
     def test_created_at_without_microseconds(self):
         self.make(created_at=datetime(2026, 12, 14, 10, 15, 30, tzinfo=UTC))
         self.assertEqual(self.get().json()['operations'][0]['created_at'], '2026-12-14T10:15:30Z')
 
     def test_large_values_have_no_exponent(self):
-        self.make(a='100', op='*', b='1', result='100')
+        self.make(expression='100 * 1', result='100')
         operation = self.get().json()['operations'][0]
         self.assertEqual(operation['result'], '100')
-        self.assertEqual(operation['operand_a'], '100')
 
     def test_pagination(self):
         for _ in range(23):
@@ -638,9 +902,9 @@ class DeleteTests(OperationsTestCase):
                 self.assertEqual(response['Allow'], 'DELETE')
 
     def test_model_str(self):
-        operation = self.make()
+        operation = self.make(expression='(1 + 2) * 3', result='9')
         operation.refresh_from_db()
-        self.assertEqual(str(operation), '1.0000000000 + 2.0000000000 = 3.0000000000')
+        self.assertEqual(str(operation), '(1 + 2) * 3 = 9.0000000000')
 
 
 class CsrfTests(OperationsTestCase):
@@ -657,12 +921,12 @@ class CsrfTests(OperationsTestCase):
         self.assertTrue(response.json()['detail'].startswith('CSRF Failed:'))
 
     def test_post_without_token_is_rejected(self):
-        self.assert_csrf_failure(self.post({'operand_a': '1', 'operator': '+', 'operand_b': '1'}))
+        self.assert_csrf_failure(self.post({'expression': '1 + 1'}))
         self.assertFalse(Operation.objects.exists())
 
     def test_post_with_token_succeeds(self):
         response = self.post(
-            {'operand_a': '1', 'operator': '+', 'operand_b': '1'},
+            {'expression': '1 + 1'},
             headers={'X-CSRFToken': self.token()},
         )
         self.assertEqual(response.status_code, 201)
@@ -690,7 +954,7 @@ class CreateThrottleTests(OperationsTestCase):
         return mock.patch.dict(ScopedRateThrottle.THROTTLE_RATES, {'operations_create': rate})
 
     def valid_post(self, client=None):
-        return self.post({'operand_a': '1', 'operator': '+', 'operand_b': '2'}, client=client)
+        return self.post({'expression': '1 + 2'}, client=client)
 
     def test_create_is_throttled_per_user(self):
         with self.throttle_rate('2/min'):
@@ -722,3 +986,108 @@ class CreateThrottleTests(OperationsTestCase):
 
     def test_default_rate(self):
         self.assertEqual(ScopedRateThrottle.THROTTLE_RATES['operations_create'], '60/min')
+
+
+migration_0002 = importlib.import_module('operations.migrations.0002_operation_expression')
+
+# (operand_a, operator, operand_b, expected expression) for legacy two-number rows.
+LEGACY_ROWS = [
+    ('10', '/', '3', '10 / 3'),
+    ('5', '-', '-2', '5 - -2'),
+    ('2.5000000000', '*', '4', '2.5 * 4'),
+    ('-0', '+', '0.0000000001', '0 + 0.0000000001'),
+    ('999999999999999.9999999999', '*', '100', '999999999999999.9999999999 * 100'),
+]
+
+
+class ExpressionBackfillTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='ada@example.com')
+
+    def legacy(self, a, op, b, deleted=False):
+        return Operation.objects.create(
+            user=self.user,
+            expression='',
+            operand_a=d(a),
+            operator=op,
+            operand_b=d(b),
+            result=d('0'),
+            deleted_at=datetime.now(UTC) if deleted else None,
+        )
+
+    def test_backfill_writes_a_op_b(self):
+        rows = [(self.legacy(a, op, b), expected) for a, op, b, expected in LEGACY_ROWS]
+        deleted = self.legacy('1', '+', '2', deleted=True)
+        migration_0002.backfill_expression(global_apps, None)
+        for row, expected in rows:
+            with self.subTest(expected):
+                row.refresh_from_db()
+                self.assertEqual(row.expression, expected)
+        deleted.refresh_from_db()
+        self.assertEqual(deleted.expression, '1 + 2')
+
+    def test_backfilled_expressions_are_canonical(self):
+        # The new grammar accepts every backfilled row and keeps its text unchanged.
+        for a, op, b, expected in LEGACY_ROWS:
+            with self.subTest(expected):
+                self.assertEqual(migration_0002.legacy_expression(d(a), op, d(b)), expected)
+                self.assertEqual(evaluate(expected)[0], expected)
+
+    def test_reverse_allowed_with_only_legacy_rows(self):
+        self.legacy('1', '+', '2')
+        migration_0002.refuse_if_expression_only_rows(global_apps, None)
+
+    def test_reverse_refuses_expression_only_rows(self):
+        self.legacy('1', '+', '2')
+        Operation.objects.create(user=self.user, expression='(1 + 2) * 3', result=d('9'))
+        with self.assertRaises(RuntimeError):
+            migration_0002.refuse_if_expression_only_rows(global_apps, None)
+
+
+class ExpressionMigrationTests(TransactionTestCase):
+    """Runs the real migration: rows written with the 0001 schema get an expression."""
+
+    MIGRATE_FROM = [('operations', '0001_initial')]
+    MIGRATE_TO = [('operations', '0002_operation_expression')]
+
+    def tearDown(self):
+        # Leave the test database on the latest schema for the following tests.
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        super().tearDown()
+
+    def migrate(self, targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+        return executor.loader.project_state(targets).apps
+
+    def test_forward_backfills_and_reverse_restores(self):
+        old_apps = self.migrate(self.MIGRATE_FROM)
+        OldUser = old_apps.get_model('auth', 'User')
+        OldOperation = old_apps.get_model('operations', 'Operation')
+        user = OldUser.objects.create(username='ada@example.com')
+        legacy = OldOperation.objects.create(
+            user=user, operand_a=d('5'), operator='-', operand_b=d('-2'), result=d('7')
+        )
+
+        new_apps = self.migrate(self.MIGRATE_TO)
+        NewOperation = new_apps.get_model('operations', 'Operation')
+        row = NewOperation.objects.get(pk=legacy.pk)
+        self.assertEqual(row.expression, '5 - -2')
+        self.assertEqual((row.operand_a, row.operator, row.operand_b), (d('5'), '-', d('-2')))
+
+        # Reversible while only legacy rows exist; the legacy data is intact.
+        old_apps = self.migrate(self.MIGRATE_FROM)
+        row = old_apps.get_model('operations', 'Operation').objects.get(pk=legacy.pk)
+        self.assertEqual((row.operand_a, row.operator, row.operand_b), (d('5'), '-', d('-2')))
+
+    def test_reverse_refuses_once_expression_rows_exist(self):
+        new_apps = self.migrate(self.MIGRATE_TO)
+        user = new_apps.get_model('auth', 'User').objects.create(username='ada@example.com')
+        new_apps.get_model('operations', 'Operation').objects.create(
+            user=user, expression='(1 + 2) * 3', result=d('9')
+        )
+        with self.assertRaises(RuntimeError):
+            self.migrate(self.MIGRATE_FROM)
