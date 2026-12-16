@@ -1,4 +1,6 @@
 import importlib
+import inspect
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest import mock
@@ -17,6 +19,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from operations.calculator import (
     DIVIDE_BY_ZERO_MESSAGE,
     INVALID_EXPRESSION_MESSAGE,
+    MAX_NESTING_DEPTH,
     OUT_OF_RANGE_MESSAGE,
     TOO_FEW_NUMBERS_MESSAGE,
     TOO_LONG_MESSAGE,
@@ -116,11 +119,31 @@ class EvaluateTests(SimpleTestCase):
             ]
         )
 
-    def test_deep_nesting_within_the_length_limit(self):
-        depth = 120
+    def test_nesting_depth_limit(self):
+        self.assertEqual(MAX_NESTING_DEPTH, 50)
+        depth = MAX_NESTING_DEPTH
         text = '(' * depth + '1 + 2' + ')' * depth
-        self.assertLessEqual(len(text), EXPRESSION_MAX_LENGTH)
         self.assertEqual(evaluate(text), (text, d('3')))
+        # Depth counts parentheses open at the same time, not in total.
+        side_by_side = ' + '.join(['(' * 30 + '1' + ')' * 30] * 2)
+        self.assertEqual(evaluate(side_by_side), (side_by_side, d('2')))
+        self.assert_error(
+            '(' * (depth + 1) + '1 + 2' + ')' * (depth + 1), INVALID_EXPRESSION_MESSAGE
+        )
+
+    def test_deepest_nesting_within_the_length_limit_is_a_validation_error(self):
+        # Rejected by the depth cap, never a RecursionError (which would be a 500), even
+        # with only 250 frames of headroom left (the cap needs about 150).
+        texts = ['(' * EXPRESSION_MAX_LENGTH, '(' * (EXPRESSION_MAX_LENGTH - 1) + '1']
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 250)
+        try:
+            for text in texts:
+                with self.subTest(len(text)):
+                    self.assertEqual(len(text), EXPRESSION_MAX_LENGTH)
+                    self.assert_error(text, INVALID_EXPRESSION_MESSAGE)
+        finally:
+            sys.setrecursionlimit(limit)
 
     def test_number_count(self):
         self.assert_results(
@@ -337,11 +360,12 @@ class EvaluateTests(SimpleTestCase):
         self.assertEqual(TOO_LONG_MESSAGE, 'Ensure this field has no more than 255 characters.')
 
     def test_canonical_form_longer_than_the_limit_is_rejected(self):
-        # 254 characters typed, but ".1+2" becomes "0.1 + 2" (3 characters more): the
-        # canonical text would have 257 characters.
-        depth = 125
-        text = '(' * depth + '.1+2' + ')' * depth
-        self.assertLessEqual(len(text), EXPRESSION_MAX_LENGTH)
+        # 254 characters typed: five ".1" each in 24 parentheses, joined by "+". The
+        # canonical text adds a "0" per number and a space on each side of the 4
+        # operators: 267 characters.
+        group = '(' * 24 + '.1' + ')' * 24
+        text = '+'.join([group] * 5)
+        self.assertEqual(len(text), 254)
         self.assert_error(text, TOO_LONG_MESSAGE)
 
     def test_format_decimal(self):
@@ -470,6 +494,8 @@ class CreateTests(OperationsTestCase):
             ('1e5 + 1', INVALID_EXPRESSION_MESSAGE),
             ('2 × 3', INVALID_EXPRESSION_MESSAGE),
             ('abc', INVALID_EXPRESSION_MESSAGE),
+            ('(' * 255, INVALID_EXPRESSION_MESSAGE),
+            ('(' * 254 + '1', INVALID_EXPRESSION_MESSAGE),
             (
                 '1' * 16 + ' + 1',
                 'Ensure that there are no more than 15 digits before the decimal point.',
@@ -647,6 +673,26 @@ class ListTests(OperationsTestCase):
         operation = self.get().json()['operations'][0]
         self.assertEqual(set(operation), OPERATION_KEYS)
         self.assertEqual(operation['expression'], '10 / 3')
+
+    def test_legacy_row_with_empty_expression_is_listed_as_a_op_b(self):
+        # A row inserted by old code during a rolling deploy has the database default ''
+        # (see migration 0002); the list still returns a non-empty, canonical expression.
+        for a, op, b, _ in LEGACY_ROWS:
+            Operation.objects.create(
+                user=self.user,
+                expression='',
+                operand_a=d(a),
+                operator=op,
+                operand_b=d(b),
+                result=d('0'),
+            )
+        response = self.get(page_size=50)
+        self.assertEqual(response.status_code, 200)
+        expressions = [op['expression'] for op in response.json()['operations']]
+        self.assertCountEqual(expressions, [expected for *_, expected in LEGACY_ROWS])
+        for expression in expressions:
+            with self.subTest(expression):
+                self.assertEqual(evaluate(expression)[0], expression)
 
     def test_created_at_without_microseconds(self):
         self.make(created_at=datetime(2026, 12, 14, 10, 15, 30, tzinfo=UTC))
@@ -1082,6 +1128,21 @@ class ExpressionMigrationTests(TransactionTestCase):
         old_apps = self.migrate(self.MIGRATE_FROM)
         row = old_apps.get_model('operations', 'Operation').objects.get(pk=legacy.pk)
         self.assertEqual((row.operand_a, row.operator, row.operand_b), (d('5'), '-', d('-2')))
+
+    def test_old_code_can_still_insert_after_the_migration(self):
+        # Rolling deploy: a replica still running the 0001 code inserts without the
+        # expression column once 0002 is applied. The database default keeps it working.
+        old_apps = self.migrate(self.MIGRATE_FROM)
+        OldOperation = old_apps.get_model('operations', 'Operation')
+        user = old_apps.get_model('auth', 'User').objects.create(username='ada@example.com')
+
+        self.migrate(self.MIGRATE_TO)
+        legacy = OldOperation.objects.create(
+            user_id=user.pk, operand_a=d('1'), operator='+', operand_b=d('2'), result=d('3')
+        )
+        row = Operation.objects.get(pk=legacy.pk)
+        self.assertEqual(row.expression, '')
+        self.assertEqual((row.operand_a, row.operator, row.operand_b), (d('1'), '+', d('2')))
 
     def test_reverse_refuses_once_expression_rows_exist(self):
         new_apps = self.migrate(self.MIGRATE_TO)

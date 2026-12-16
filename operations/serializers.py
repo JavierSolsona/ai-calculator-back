@@ -33,6 +33,16 @@ class OperationSerializer(serializers.ModelSerializer):
         fields = ['id', 'expression', 'result', 'created_at']
         read_only_fields = fields
 
+    def to_representation(self, instance: Operation) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        a, op, b = instance.operand_a, instance.operator, instance.operand_b
+        if not data['expression'] and a is not None and op and b is not None:
+            # A row inserted by pre-expression code during a rolling deploy gets the
+            # database default '' (see migration 0002). Build the same "a op b" text the
+            # migration backfill writes, so the API never returns an empty expression.
+            data['expression'] = f'{format_decimal(a)} {op} {format_decimal(b)}'
+        return data
+
 
 class StrictCharField(serializers.CharField):
     """A ``CharField`` that only accepts JSON strings (DRF's also converts numbers)."""

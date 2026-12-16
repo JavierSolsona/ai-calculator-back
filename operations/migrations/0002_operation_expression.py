@@ -64,12 +64,13 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        # Temporary default '' for the existing rows; not kept in the model state.
+        # Database default '' (kept, also in the model): existing rows get '' before the
+        # backfill, and during a rolling deploy the old code's INSERT (which has no
+        # expression column) still succeeds instead of failing on NOT NULL.
         migrations.AddField(
             model_name='operation',
             name='expression',
-            field=models.CharField(default='', max_length=255),
-            preserve_default=False,
+            field=models.CharField(db_default='', max_length=255),
         ),
         migrations.AlterField(
             model_name='operation',

@@ -48,7 +48,9 @@ class Operation(models.Model):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='operations'
     )
-    expression = models.CharField(max_length=EXPRESSION_MAX_LENGTH)
+    # db_default '' only so code from before this column can still insert during a
+    # rolling deploy (see migration 0002); new code always sets the expression.
+    expression = models.CharField(max_length=EXPRESSION_MAX_LENGTH, db_default='')
     operand_a = models.DecimalField(
         max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES, null=True, blank=True
     )

@@ -62,6 +62,11 @@ _TOKEN_RE = re.compile(
 )
 _OPERATORS = frozenset('+-*/')
 
+# Parentheses open at the same time. Each level costs about three Python frames in the
+# parser, so the cap keeps parsing far from the recursion limit (a RecursionError would
+# be a 500); far more than 5 numbers can use.
+MAX_NESTING_DEPTH = 50
+
 # Validates one number with the same limits and messages as the old operand fields.
 _NUMBER_FIELD = serializers.DecimalField(
     max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES
@@ -161,6 +166,8 @@ class _Parser:
             return _Number('-' + number)
         if current == '(':
             self.depth += 1
+            if self.depth > MAX_NESTING_DEPTH:
+                raise _error(INVALID_EXPRESSION_MESSAGE)
             inner = self.expression()
             closing = self.take()
             if closing is None:
