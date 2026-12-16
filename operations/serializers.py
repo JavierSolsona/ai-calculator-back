@@ -5,8 +5,8 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import serializers
 
-from .calculator import compute, format_decimal
-from .models import DECIMAL_PLACES, OPERAND_MAX_DIGITS, Operation, Operator
+from .calculator import evaluate, format_decimal
+from .models import EXPRESSION_MAX_LENGTH, Operation
 
 NAIVE_DATETIME_MESSAGE = 'Include a timezone offset.'
 FROM_NOT_BEFORE_TO_MESSAGE = '"from" must be earlier than "to".'
@@ -23,35 +23,51 @@ class PlainDecimalField(serializers.DecimalField):
 
 
 class OperationSerializer(serializers.ModelSerializer):
-    """Public view of an operation. Never includes ``user`` or ``deleted_at``."""
+    """Public view of an operation. Never includes ``user``, ``deleted_at`` or the legacy
+    ``operand_a`` / ``operator`` / ``operand_b`` columns."""
 
-    operand_a = PlainDecimalField(max_digits=None, decimal_places=None, read_only=True)
-    operand_b = PlainDecimalField(max_digits=None, decimal_places=None, read_only=True)
     result = PlainDecimalField(max_digits=None, decimal_places=None, read_only=True)
 
     class Meta:
         model = Operation
-        fields = ['id', 'operand_a', 'operator', 'operand_b', 'result', 'created_at']
+        fields = ['id', 'expression', 'result', 'created_at']
         read_only_fields = fields
+
+    def to_representation(self, instance: Operation) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        a, op, b = instance.operand_a, instance.operator, instance.operand_b
+        if not data['expression'] and a is not None and op and b is not None:
+            # A row inserted by pre-expression code during a rolling deploy gets the
+            # database default '' (see migration 0002). Build the same "a op b" text the
+            # migration backfill writes, so the API never returns an empty expression.
+            data['expression'] = f'{format_decimal(a)} {op} {format_decimal(b)}'
+        return data
+
+
+class StrictCharField(serializers.CharField):
+    """A ``CharField`` that only accepts JSON strings (DRF's also converts numbers)."""
+
+    def to_internal_value(self, data: Any) -> str:
+        if not isinstance(data, str):
+            self.fail('invalid')
+        return super().to_internal_value(data)
 
 
 class OperationCreateSerializer(serializers.Serializer):
-    """Validate ``operand_a operator operand_b``, compute the result and store it."""
+    """Validate an arithmetic expression, compute the result and store it."""
 
-    operand_a = serializers.DecimalField(
-        max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES
-    )
-    operator = serializers.ChoiceField(choices=Operator.values)
-    operand_b = serializers.DecimalField(
-        max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES
-    )
+    expression = StrictCharField(max_length=EXPRESSION_MAX_LENGTH, trim_whitespace=True)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
-        attrs['result'] = compute(attrs['operand_a'], attrs['operator'], attrs['operand_b'])
+        attrs['expression'], attrs['result'] = evaluate(attrs['expression'])
         return attrs
 
     def create(self, validated_data: dict[str, Any]) -> Operation:
-        return Operation.objects.create(user=self.context['request'].user, **validated_data)
+        return Operation.objects.create(
+            user=self.context['request'].user,
+            expression=validated_data['expression'],
+            result=validated_data['result'],
+        )
 
 
 class AwareDateTimeField(serializers.DateTimeField):

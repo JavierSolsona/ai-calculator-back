@@ -2,11 +2,15 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-# Limits shared with the frontend (see tasks/calculator/api-contract.md): operands have
-# at most 15 integer digits and 10 decimal places.
+# Limits shared with the frontend (see tasks/add-calculator-capabilities/api-contract.md):
+# an expression has at most 255 characters and 2 to 5 numbers; each number has at most
+# 15 integer digits and 10 decimal places (25 digits in total).
 OPERAND_MAX_DIGITS = 25
 RESULT_MAX_DIGITS = 40
 DECIMAL_PLACES = 10
+EXPRESSION_MAX_LENGTH = 255
+MIN_NUMBERS = 2
+MAX_NUMBERS = 5
 
 
 class Operator(models.TextChoices):
@@ -31,7 +35,11 @@ class OperationQuerySet(models.QuerySet):
 
 
 class Operation(models.Model):
-    """A completed two-number calculation, stored for its user's history.
+    """A completed calculation (an arithmetic expression), stored for its user's history.
+
+    ``expression`` is the canonical text (see ``calculator.evaluate``). ``operand_a``,
+    ``operator`` and ``operand_b`` are legacy columns from two-number calculations: kept
+    for the rows created before expressions existed, ``NULL`` on new rows.
 
     Rows are never deleted by the API: ``soft_delete()`` sets ``deleted_at`` and the
     row disappears from every listing.
@@ -40,9 +48,19 @@ class Operation(models.Model):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='operations'
     )
-    operand_a = models.DecimalField(max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES)
-    operator = models.CharField(max_length=1, choices=Operator.choices)
-    operand_b = models.DecimalField(max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES)
+    # db_default '' only so code from before this column can still insert during a
+    # rolling deploy (see migration 0002); new code always sets the expression.
+    expression = models.CharField(max_length=EXPRESSION_MAX_LENGTH, db_default='')
+    operand_a = models.DecimalField(
+        max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES, null=True, blank=True
+    )
+    # Legacy column: NULL (not '') means "no operator", like the two operand columns.
+    operator = models.CharField(  # noqa: DJ001
+        max_length=1, choices=Operator.choices, null=True, blank=True
+    )
+    operand_b = models.DecimalField(
+        max_digits=OPERAND_MAX_DIGITS, decimal_places=DECIMAL_PLACES, null=True, blank=True
+    )
     result = models.DecimalField(max_digits=RESULT_MAX_DIGITS, decimal_places=DECIMAL_PLACES)
     created_at = models.DateTimeField(auto_now_add=True)
     deleted_at = models.DateTimeField(null=True, blank=True, default=None)
@@ -58,7 +76,7 @@ class Operation(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f'{self.operand_a} {self.operator} {self.operand_b} = {self.result}'
+        return f'{self.expression} = {self.result}'
 
     def soft_delete(self) -> bool:
         """Soft-delete this row if it is still alive; return whether this call deleted it."""

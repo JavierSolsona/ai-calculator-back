@@ -134,13 +134,18 @@ Users are Django's built-in `auth.User` (no custom user model):
 (Django's default hasher) and must be at least 16 characters and pass Django's
 similarity, common-password and all-numeric validators.
 
-`operations.Operation` is the first project model (migration
-`operations/migrations/0001_initial.py`). Each row stores one calculation of a user:
-`operand_a`, `operator` (`+ - * /`), `operand_b`, the backend-computed `result`,
-`created_at` and `deleted_at`. Operands allow 15 integer digits and 10 decimal places;
-results are computed with `Decimal` (never `float`) and rounded half-even to 10 decimal
-places. Deleting from the API is a soft delete: `deleted_at` is set and the row is hidden
-from every listing, but stays in the database.
+`operations.Operation` is the first project model (migrations in
+`operations/migrations/`). Each row stores one calculation of a user: the canonical
+`expression` (e.g. `(7 + 5) * 2 - 4 / 2`), the backend-computed `result`, `created_at` and
+`deleted_at`. An expression has 2 to 5 numbers, the operators `+ - * /` with the usual
+precedence, parentheses, and a unary minus directly before a number; each number allows
+15 integer digits and 10 decimal places. `operations/calculator.py` parses it with a
+hand-written recursive-descent parser (never `eval`) and computes with `Decimal` (never
+`float`); only the final result is rounded half-even to 10 decimal places. The legacy
+columns `operand_a`, `operator` and `operand_b` (two-number calculations, before
+migration `0002`) are kept but `NULL` on new rows. Deleting from the API is a soft
+delete: `deleted_at` is set and the row is hidden from every listing, but stays in the
+database.
 
 The Django admin is not installed. Add it back (preferably at a non-default path) when it
 is needed.
@@ -157,7 +162,7 @@ is needed.
 | GET | `/api/auth/me/` | The logged-in user, or 401 |
 | GET | `/api/auth/session/` | Session status, always 200: `{"authenticated": true, "user": {…}}` or `{"authenticated": false, "user": null}`. `Cache-Control: no-store`, not throttled |
 | GET | `/api/operations/` | The logged-in user's non-deleted operations, newest first. Query params: `page`, `page_size` (default 10, max 100), `from` (inclusive) and `to` (exclusive), ISO 8601 datetimes with a timezone offset. Returns `{"operations": […], "count", "page", "page_size", "total_pages"}`. `Cache-Control: no-store` |
-| POST | `/api/operations/` | Compute and store `{"operand_a", "operator", "operand_b"}`; returns `201 {"operation": {…}}`. Invalid input (e.g. division by zero) is `400` and nothing is stored. Throttled per user (`429`) |
+| POST | `/api/operations/` | Compute and store `{"expression": "(2 + 3) * 4"}`; returns `201 {"operation": {"id", "expression", "result", "created_at"}}`. Invalid input (e.g. division by zero, unbalanced parentheses, more than 5 numbers) is `400` and nothing is stored. Throttled per user (`429`) |
 | DELETE | `/api/operations/{id}/` | Soft-delete one of the user's operations: `204`, or `404` if unknown, another user's or already deleted |
 
 The full contracts (bodies, errors, CSRF flow) are in each feature's `api-contract.md`.
