@@ -2,7 +2,13 @@
 
 Django 6.1 backend for the AI Calculator, with an HTTP API built on
 [Django REST framework](https://www.django-rest-framework.org/) (DRF). The frontend is a
-React 19 app.
+React 19 app:
+[`ai-calculator-front`](https://github.com/JavierSolsona/ai-calculator-front).
+
+This project was built by the
+[AI Engineering Team](https://github.com/JavierSolsona/ai-engineering-team-calculator),
+a set of Claude Code agents that implement features across this repository and the
+frontend.
 
 ## Requirements
 
